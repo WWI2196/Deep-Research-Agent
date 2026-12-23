@@ -2,7 +2,8 @@
 
 function renderMarkdown(text) {
   if (!text) return '';
-  // Reports quote web pages, so rendered HTML must go through the sanitizer
+  // Reports quote web pages, so rendered HTML must go through the sanitizer.
+  // Images are dropped because loading one tells its host that the report was opened.
   if (typeof marked === 'undefined' || typeof DOMPurify === 'undefined') {
     return `<pre>${escapeHtml(text)}</pre>`;
   }
@@ -23,7 +24,7 @@ function renderMarkdown(text) {
   content = content.replace(/\[\^(\d+)\](?!:)/g, '<sup>[$1]</sup>');
 
   try {
-    return DOMPurify.sanitize(marked.parse(content));
+    return DOMPurify.sanitize(marked.parse(content), { FORBID_TAGS: ['img', 'style', 'form'] });
   } catch {
     return escapeHtml(content);
   }

@@ -22,16 +22,16 @@ A multi-agent deep research system that plans, searches, reads, reflects, and sy
 2. **plan** — Generate structured research plan (dimensions + keywords + source types)
 3. **split** — Break plan into 3-8 parallel subtasks
 4. **subagents** — Concurrent subagent execution (web search + document library RAG)
-5. **reflection** — Quantitative per-dimension scoring; gaps trigger re-search
+5. **reflection** — Scores the reports; low scores, failed subtasks, and short or under-cited reports trigger more research
 6. **synthesize** — Single-pass LLM synthesis with truncation recovery + parallel section deepening
-7. **cite** — Rule-based citation numbering + URL liveness verification
+7. **cite** — Rule-based citation numbering; URLs the research never returned are removed
 
 ### State (`ResearchState` in `src/backend/models.py`)
 
 TypedDict maintaining:
 - `query`, `research_plan` (structured dict), `subtasks`, `subagent_reports`
 - `sources`, `iteration_count`, `cited_report`, `memory`
-- `query_cache`, `synthesis_retry_count`, `context_compress_retries`, `keep_tool_results`
+- `depth_profile`, `usage`; LangGraph drops keys that are not declared here
 - `document_collections` — selected RAG collections for this run
 - `_subtask_report_map: dict[str, str]` — subtask_id → report (deduplication for reflection re-runs)
 
@@ -42,10 +42,13 @@ TypedDict maintaining:
 | `server.py` | FastAPI app, 23 REST endpoints + SSE streaming; all sync DB calls wrapped with `asyncio.to_thread` |
 | `graph.py` | LangGraph pipeline definition, 7 async nodes; persistence calls parallelized via `asyncio.gather` |
 | `planning.py` | `generate_research_plan`, `split_into_subtasks` |
-| `subagent.py` | Subagent orchestration: query gen, search, evaluate (parallel batches), extract, report |
+| `subagent.py` | `run_subagent` (one ReAct run with its evidence store), `run_subagents_parallel` |
+| `react_agent.py` / `tools.py` | JSON think/act/observe loop, and the tools bound to a subtask's evidence store |
+| `evidence.py` | `EvidenceStore`: page text kept outside the model's context, BM25 passage selection |
+| `usage.py` | Calls, tokens and cost per run |
 | `synthesis.py` | `synthesize_report`, `add_citations`, parallel thin-section deepening |
 | `search.py` | SearXNG (async aiohttp pool) + Crawl4AI browser pool + trafilatura fast path |
-| `llm.py` | Unified async `chat()` with per-role provider routing; messages shallow-copy to prevent mutation |
+| `llm.py` | Unified async `chat()`: concurrency limit, pacing, retries, adapts to parameters a model rejects |
 | `config.py` | Config loading: env var > `~/.deep-research/config.yaml` > default |
 | `persistence.py` | SQLite I/O (8 tables) with thread-local connection pool + WAL mode |
 | `document_store.py` | Chroma + bm25s + RRF hybrid retrieval; singleton pattern; parallel collection/vector/BM25 queries |
@@ -53,20 +56,18 @@ TypedDict maintaining:
 
 ### Agent Roles (LLM Routing)
 
-7 roles, each can use different provider+model:
-- `planner`, `splitter`, `subagent`, `evaluator`, `coordinator`, `reflection`, `citation`
+6 roles. All share one OpenAI-compatible endpoint; each can use its own model and `reasoning_effort`:
+- `planner`, `splitter`, `subagent`, `evaluator`, `coordinator`, `reflection`
 
-Providers: mimo, openai, anthropic, gemini, deepseek, openrouter
+Presets: gemini, openai, openrouter, anthropic, deepseek, or any `llm.base_url`
 
 ### Subagent Flow (`run_subagent`)
 
-1. **Rules-based query generation** (keywords × source_type modifiers)
-2. **Parallel search**: SearXNG + document library hybrid retrieval
-3. **Batch evaluation**: All batches in parallel via `asyncio.gather` (not sequential)
-4. **Content extraction**: trafilatura fast path (~0.2s) → Crawl4AI browser pool (~4s) → Chrome fallback
-5. **Evidence building**: Keep top evidence, compress if needed
-6. **Report writing**: With `[src: url]` inline citations
-7. **Validation**: Retry on empty report or missing citations
+1. **Search**: several queries per round, in parallel, plus document library retrieval; repeats are served from the run's cache
+2. **Evaluate**: new sources scored in parallel batches
+3. **Read**: the best pages are fetched into the evidence store; the model sees short excerpts
+4. **Submit**: `submit_report` writes the report, with `[src: url]` citations, from the passages most relevant to the subtask
+5. **Validation**: rewritten once if citations are missing
 
 ### Content Extraction Pipeline
 
@@ -82,9 +83,9 @@ Connection pools:
 
 ### Synthesis & Citations
 
-- **synthesize_report**: Single-pass with max_tokens=30000, 6-round truncation continuation, failure summary retry
+- **synthesize_report**: Single pass with truncation continuation; output length follows the model's limit
 - **_deepen_thin_sections**: All thin sections expanded in parallel via `asyncio.gather` (max 3 concurrent LLM calls)
-- **add_citations**: Rule-based parsing of `[src: url]` → `[^n]`, concurrent URL liveness check (8-way parallel)
+- **add_citations**: Rule-based `[src: url]` → `[^n]`; unknown URLs removed, never-opened sources marked
 - Auto-strips duplicate References/Sources sections generated by LLM
 
 ## Development Commands
@@ -92,13 +93,14 @@ Connection pools:
 ```bash
 # Install dependencies
 uv sync                                    # all deps
-uv sync --group dev                        # + ruff, mypy
+uv sync --group dev                        # + ruff, mypy, pytest
 
 # Start server
 uv run uvicorn src.backend.server:app --host 127.0.0.1 --port 8787
 
 # Lint & type check
-uv run ruff check src/
+uv run pytest                              # offline, with a stand-in model, search and web
+uv run ruff check src/ tests/
 uv run mypy src/ --strict                  # not yet passing
 
 # Start SearXNG (required for search)
@@ -114,7 +116,8 @@ curl "http://127.0.0.1:8080/search?q=test&format=json"
 - **State immutability**: Prefer creating new state objects over mutation
 - **LLM messages**: Always shallow-copy messages list before modification (date prefix injection)
 - **Citations**: Always use `[src: url]` format in subagent reports; synthesis must not generate References/Sources sections
-- **Config preservation**: `save_config()` must preserve unmanaged sections (providers, search)
+- **Config preservation**: `save_config()` must preserve unmanaged settings and must not write environment keys to disk
+- **Untrusted text**: wrap web and document text as data in prompts; render reports only through DOMPurify
 - **Tracing**: Use `trace()` / `trace_llm_call()` for observability; `run_id` propagated via `contextvars`
 - **Error handling**: Self-heal JSON parse failures by feeding error back to LLM; fallback strategies for empty results
 
@@ -136,7 +139,7 @@ curl "http://127.0.0.1:8080/search?q=test&format=json"
 
 ## Performance Characteristics
 
-Typical research task (4 subagents, 2 iterations):
+Measured before the December 2026 upgrade and not repeated since (4 subagents, 2 iterations):
 - **Total time**: ~30 minutes
 - **LLM calls**: ~100 (94 subagent + 7 coordinator + others)
 - **Sources collected**: ~130
@@ -150,7 +153,7 @@ Bottleneck breakdown:
 
 ## Testing & Verification
 
-- Run `uv run ruff check src/` before committing
+- Run `uv run pytest` and `uv run ruff check src/ tests/` before committing
 - Run `uv run mypy src/ --strict` when possible
 - Verify SearXNG is running before testing search functionality
 - Check `~/.deep-research/history.db` and `~/.deep-research/chroma/` for local data

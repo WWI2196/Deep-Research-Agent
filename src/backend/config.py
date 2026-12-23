@@ -68,7 +68,7 @@ class AppConfig:
     base_url: str = "https://api.openai.com/v1"
     api_key: str = ""
     default_model: str = "gpt-4o"
-    quality_threshold: float = 0.65
+    quality_threshold: float | None = None  # None = use the research depth's value
     max_sources_per_domain: int = 5
     context_compress_retries: int = 1
     keep_tool_results: int = 5
@@ -183,7 +183,7 @@ def load_config() -> AppConfig:
 
     research_yaml = yaml_cfg.get("research", {}) or {}
 
-    def _research_float(env_key: str, yaml_key: str, default: float) -> float:
+    def _research_float(env_key: str, yaml_key: str, default: float | None) -> float | None:
         env_val = os.getenv(env_key)
         if env_val is not None:
             return float(env_val)
@@ -218,7 +218,7 @@ def load_config() -> AppConfig:
         base_url=base_url,
         api_key=api_key,
         default_model=default_model,
-        quality_threshold=_research_float("QUALITY_THRESHOLD", "quality_threshold", 0.6),
+        quality_threshold=_research_float("QUALITY_THRESHOLD", "quality_threshold", None),
         max_sources_per_domain=_research_int("MAX_SOURCES_PER_DOMAIN", "max_sources_per_domain", 5),
         context_compress_retries=_research_int("CONTEXT_COMPRESS_RETRIES", "context_compress_retries", 1),
         keep_tool_results=_research_int("KEEP_TOOL_RESULTS", "keep_tool_results", 5),

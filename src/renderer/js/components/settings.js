@@ -25,7 +25,7 @@ async function initSettingsPage() {
         <h3>Research Defaults</h3>
         <div class="settings-row">
           <label>Quality Threshold</label>
-          <input id="s-quality-threshold" type="number" min="0" max="1" step="0.05" value="${cfg.quality_threshold || 0.7}">
+          <input id="s-quality-threshold" type="number" min="0" max="1" step="0.05" value="${cfg.quality_threshold ?? ''}" placeholder="Set by research depth">
         </div>
       </div>
       <button class="btn-primary" onclick="saveSettings()" style="align-self:flex-start">Save Settings</button>
@@ -41,7 +41,9 @@ async function saveSettings() {
   const baseUrl = document.getElementById('s-base-url').value.trim();
   const apiKey = document.getElementById('s-api-key').value.trim();
   const model = document.getElementById('s-default-model').value.trim();
-  const qualityThreshold = parseFloat(document.getElementById('s-quality-threshold').value);
+  // An empty field goes back to the threshold of the chosen research depth
+  const threshold = document.getElementById('s-quality-threshold').value;
+  const qualityThreshold = threshold === '' ? null : parseFloat(threshold);
 
   try {
     await saveConfig({
