@@ -1,38 +1,50 @@
-# Deep Research Agent 配置
-# 复制为 ~/.deep-research/config.yaml 并修改
+# Deep Research Agent configuration
+# Copy to ~/.deep-research/config.yaml. Every setting is optional.
+# ${VAR} is replaced with the environment variable of that name.
 
-# ── LLM 配置（OpenAI 兼容接口）─────────────────────────────────────
+# ── Model provider ────────────────────────────────────────────────
 llm:
-  base_url: https://api.openai.com/v1
-  api_key: your-api-key-here
-  model: gpt-4o
+  # gemini, openai, anthropic, deepseek or openrouter.
+  # For any other OpenAI-compatible endpoint, set base_url and api_key instead.
+  provider: gemini
+  api_key: ${GEMINI_API_KEY}
+  model: gemini-3.8-flash
+  # base_url: http://127.0.0.1:11434/v1
 
-# ── 按角色分配模型（可选）───────────────────────────────────────────
-# 所有角色共用同一个 base_url 和 api_key，但可以指定不同模型
-roles:
-  planner: { model: gpt-4o }
-  subagent: { model: gpt-4o }
-  coordinator: { model: gpt-4o }
-  reflection: { model: gpt-4o }
+  # max_concurrent: 8          # model calls in flight at once
+  # requests_per_minute: 10    # spacing for free tiers; 0 = off
+  # max_output_tokens: 16000   # lower it if your model rejects long outputs
 
-# ── 搜索 ──────────────────────────────────────────────────────────
-#   使用自托管 SearXNG (http://127.0.0.1:8080)
-#   通过 SEARXNG_BASE 环境变量可自定义地址
-#   无需 API Key
+  # USD per million tokens. Needed only to show the cost of a report.
+  # Check your provider's price list: these change.
+  # prices:
+  #   gemini-3.8-flash: { input: 0.75, output: 3.75 }
 
-# ── 研究默认参数 ────────────────────────────────────────────────────
+# ── Models per role ───────────────────────────────────────────────
+# Roles: planner, splitter, subagent, evaluator, coordinator, reflection.
+# All of them use the provider above.
+# roles:
+#   evaluator: { model: gemini-3.1-flash-lite }
+#   splitter: { model: gemini-3.1-flash-lite }
+#   coordinator: { reasoning_effort: high }
+
+# ── Research ──────────────────────────────────────────────────────
 research:
-  quality_threshold: 0.7
+  output_language: auto        # auto = same language as the question
   max_sources_per_domain: 5
-  log_level: debug
-  # 上下文管理
-  keep_tool_results: 3              # 每 subagent 最少保留证据条数
-  max_evidence_tokens: 8000         # 单 subagent 证据总 token 预算
-  max_evidence_per_item: 3000       # 单条证据最大字符数
-  # 来源配额（防止文档来源挤占网络来源）
-  source_type_quotas:
+  log_level: info              # debug, info, warning or error
+  # quality_threshold: 0.65    # overrides the value of the chosen depth
+  source_type_quotas:          # stops documents from crowding out web sources
     document: 3
     web: 8
   min_source_per_type:
     document: 1
     web: 2
+
+# ── Document library (re-index after changing) ────────────────────
+library:
+  embedding_model: BAAI/bge-small-zh-v1.5   # English: BAAI/bge-small-en-v1.5
+  contextual_chunks: false                  # one model call per chunk when true
+
+# SearXNG is read from the SEARXNG_BASE environment variable
+# (default http://127.0.0.1:8080).

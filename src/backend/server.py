@@ -105,7 +105,7 @@ def _initial_state(request: ResearchRequest, run_id: str) -> dict[str, Any]:
         "errors": [],
         # None means "use the depth profile's value"
         "max_iterations": request.max_iterations,
-        "quality_threshold": request.quality_threshold,
+        "quality_threshold": request.quality_threshold or cfg.quality_threshold,
         "context_compress_retries": (
             request.context_compress_retries or cfg.context_compress_retries
         ),
@@ -336,7 +336,7 @@ async def update_config(request: ConfigUpdateRequest):
         cfg.api_key = request.api_key
     if request.default_model is not None:
         cfg.default_model = request.default_model
-    if request.quality_threshold is not None:
+    if "quality_threshold" in request.model_fields_set:
         cfg.quality_threshold = request.quality_threshold
     if request.context_compress_retries is not None:
         cfg.context_compress_retries = request.context_compress_retries

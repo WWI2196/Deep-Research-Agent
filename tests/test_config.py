@@ -48,6 +48,16 @@ def test_save_does_not_copy_environment_keys_to_disk(monkeypatch, write_config):
     assert saved == {"provider": "gemini", "api_key": "${MY_KEY}", "model": "other-model"}
 
 
+def test_quality_threshold_setting_reaches_the_run(write_config):
+    from src.backend.models import ResearchRequest
+    from src.backend.server import _initial_state
+
+    write_config({"research": {"quality_threshold": 0.9}})
+    assert _initial_state(ResearchRequest(query="q"), "r")["quality_threshold"] == 0.9
+    write_config({})
+    assert _initial_state(ResearchRequest(query="q"), "r")["quality_threshold"] is None
+
+
 def test_saving_the_masked_key_keeps_the_real_one(write_config):
     from fastapi.testclient import TestClient
 
