@@ -151,6 +151,7 @@ class ResearchRequest(BaseModel):
     quality_threshold: float | None = None
     context_compress_retries: int | None = None
     keep_tool_results: int | None = None
+    provider: str | None = None  # with model: replaces the default model for this run
     model: str | None = None
     document_collections: list[str] | None = None
     output_language: str | None = None
@@ -162,8 +163,9 @@ class ResearchResponse(BaseModel):
 
 
 class ConfigUpdateRequest(BaseModel):
+    provider: str | None = None
     base_url: str | None = None
-    api_key: str | None = None
+    api_key: str | None = None  # for the chosen provider
     default_model: str | None = None
     quality_threshold: float | None = None
     context_compress_retries: int | None = None

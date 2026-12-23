@@ -13,7 +13,15 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .config import get_config, reload_config, save_config
+from . import llm
+from .config import (
+    PROVIDER_PRESETS,
+    AppConfig,
+    RoleConfig,
+    get_config,
+    reload_config,
+    save_config,
+)
 from .document_store import get_document_store
 from .export import export_markdown
 from .graph import build_and_run_graph
@@ -60,11 +68,11 @@ def _get_error_hint(error_msg: str) -> str:
         return "API credits depleted. Check your billing at the provider's dashboard."
     if "404" in lower or "not found" in lower:
         return "Model not found or temporarily unavailable."
-    if "401" in lower or "unauthorized" in lower:
+    if "401" in lower or "unauthorized" in lower or "api key" in lower:
         return "Invalid API key. Check your settings."
     if "403" in lower:
         return "Access denied. Your API key may lack permissions for this model."
-    if "rate" in lower or "429" in lower:
+    if "rate limit" in lower or "429" in lower:
         return "Rate limited. Will retry automatically."
     return ""
 
@@ -95,11 +103,24 @@ async def shutdown():
     close_connections()
 
 
+def _run_model(request: ResearchRequest) -> tuple[str, str]:
+    """The provider and default model a run will use."""
+    cfg = get_config()
+    provider = request.provider or cfg.provider
+    if request.model or provider == cfg.provider:
+        return provider, request.model or cfg.default_model
+    preset = PROVIDER_PRESETS.get(provider)
+    return provider, preset.model if preset else ""
+
+
 def _initial_state(request: ResearchRequest, run_id: str) -> dict[str, Any]:
     cfg = get_config()
+    provider, model = _run_model(request)
     return {
         "user_query": request.query,
         "run_id": run_id,
+        "provider": provider,
+        "model": model,
         "depth": request.depth,
         "events": [],
         "errors": [],
@@ -154,10 +175,10 @@ async def _launch(
     request: ResearchRequest, on_event: Callable[[dict], Awaitable[None]],
 ) -> tuple[str, asyncio.Task]:
     """Record the run, then start it in the background."""
-    cfg = get_config()
+    provider, model = _run_model(request)
     run_id = os.urandom(8).hex()
     _cancel_flags[run_id] = asyncio.Event()
-    await persist_run(run_id, request.query, cfg.base_url, cfg.default_model)
+    await persist_run(run_id, request.query, provider, model)
     task = asyncio.create_task(_run_research(_initial_state(request, run_id), run_id, on_event))
     # The task may outlive its request. Read its error so asyncio does not log it again.
     task.add_done_callback(lambda t: t.cancelled() or t.exception())
@@ -176,16 +197,16 @@ async def start_research(request: ResearchRequest) -> ResearchResponse:
 
 @app.post("/api/research/stream", include_in_schema=False)
 async def stream_research(request: ResearchRequest):
-    cfg = get_config()
+    _provider, model = _run_model(request)
     event_queue: asyncio.Queue = asyncio.Queue()
     run_id, task = await _launch(request, event_queue.put)
 
     async def generator():
         yield serialize_event("phase-update", {
             "phase": "init",
-            "message": f"Starting research (model: {cfg.default_model})",
+            "message": f"Starting research (model: {model})",
             "run_id": run_id,
-            "model": cfg.default_model,
+            "model": model,
         })
 
         while not task.done():
@@ -219,7 +240,7 @@ async def stream_research(request: ResearchRequest):
             "total_reports": len(final_state.get("subagent_reports", [])),
             "iterations": final_state.get("iteration_count", 0),
             "usage": final_state.get("usage"),
-            "model": cfg.default_model,
+            "model": model,
         })
 
     return StreamingResponse(
@@ -308,15 +329,36 @@ async def get_report(run_id: str):
     return report
 
 
+def _mask(key: str) -> str:
+    if not key:
+        return ""
+    return f"{key[:4]}****{key[-4:]}" if len(key) > 8 else "****"
+
+
+def _describe_providers(cfg: AppConfig) -> list[dict[str, Any]]:
+    """Every provider the user can pick, without revealing keys."""
+    out = []
+    for name in cfg.provider_names():
+        preset = PROVIDER_PRESETS.get(name)
+        connection = cfg.connect(name)
+        out.append({
+            "name": name,
+            "base_url": connection.base_url,
+            "api_key": _mask(connection.api_key),
+            "default_model": preset.model if preset else "",
+            "is_preset": preset is not None,
+        })
+    return out
+
+
 @app.get("/api/config")
 async def get_app_config():
     cfg = get_config()
-    api_key_masked = ""
-    if cfg.api_key:
-        api_key_masked = cfg.api_key[:4] + "****" + cfg.api_key[-4:] if len(cfg.api_key) > 8 else "****"
     return {
+        "provider": cfg.provider,
+        "providers": _describe_providers(cfg),
         "base_url": cfg.base_url,
-        "api_key": api_key_masked,
+        "api_key": _mask(cfg.api_key),
         "default_model": cfg.default_model,
         "quality_threshold": cfg.quality_threshold,
         "context_compress_retries": cfg.context_compress_retries,
@@ -329,13 +371,26 @@ async def get_app_config():
 @app.post("/api/config")
 async def update_config(request: ConfigUpdateRequest):
     cfg = reload_config()
-    if request.base_url is not None:
-        cfg.base_url = request.base_url
+    provider = cfg.provider if request.provider is None else request.provider.strip().lower()
     # The settings page shows a masked key and sends it back unchanged
-    if request.api_key is not None and "****" not in request.api_key:
-        cfg.api_key = request.api_key
+    api_key = request.api_key if request.api_key and "****" not in request.api_key else None
+    base_url = (request.base_url or "").strip() or None
+    if provider == cfg.provider:
+        cfg.api_key = api_key or cfg.api_key
+        cfg.base_url = base_url or cfg.base_url
+    else:
+        preset = PROVIDER_PRESETS.get(provider)
+        entry = dict(cfg.providers.get(provider) or {})
+        if api_key:
+            entry["api_key"] = api_key
+        if base_url and not (preset and base_url == preset.base_url):
+            entry["base_url"] = base_url
+        if preset is None and not entry.get("base_url"):
+            raise HTTPException(400, f"'{provider}' needs a base URL.")
+        cfg.providers[provider] = entry
+        cfg.provider = provider
     if request.default_model is not None:
-        cfg.default_model = request.default_model
+        cfg.default_model = request.default_model.strip()
     if "quality_threshold" in request.model_fields_set:
         cfg.quality_threshold = request.quality_threshold
     if request.context_compress_retries is not None:
@@ -344,15 +399,19 @@ async def update_config(request: ConfigUpdateRequest):
         cfg.keep_tool_results = request.keep_tool_results
     if request.log_level is not None:
         cfg.log_level = request.log_level
-    if request.roles:
-        from .config import RoleConfig
-        for role_name, role_data in request.roles.items():
-            cfg.roles[role_name] = RoleConfig(
-                model=role_data.get("model", cfg.default_model),
-                reasoning_effort=role_data.get("reasoning_effort"),
-            )
+    for role_name, role_data in (request.roles or {}).items():
+        previous = cfg.get_role(role_name)
+        role = RoleConfig(
+            model=role_data.get("model", previous.model),
+            provider=role_data.get("provider", previous.provider),
+            reasoning_effort=role_data.get("reasoning_effort", previous.reasoning_effort),
+        )
+        if role.to_dict():
+            cfg.roles[role_name] = role
+        else:
+            cfg.roles.pop(role_name, None)
     save_config(cfg)
-    from . import llm
+    reload_config()
     llm.invalidate_client_cache()
     return {"status": "saved"}
 
@@ -369,8 +428,13 @@ async def health():
 
 
 @app.get("/api/models")
-async def list_models():
-    return {"providers": [], "details": {}}
+async def list_models(provider: str = ""):
+    """Models the configured key can use, asked live from the provider."""
+    try:
+        return {"models": await llm.list_models(provider or get_config().provider), "error": ""}
+    except Exception as e:
+        logger.info("Could not list models for %s: %s", provider, e)
+        return {"models": [], "error": _get_error_hint(str(e)) or "Could not reach the provider."}
 
 
 # ── Tracing / Logs ──────────────────────────────────────────────

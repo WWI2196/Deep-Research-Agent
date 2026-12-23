@@ -1,6 +1,7 @@
 """Unified async LLM call routing with OpenAI-compatible API."""
 
 import asyncio
+import contextvars
 import datetime
 import logging
 import random
@@ -10,42 +11,79 @@ from typing import Any
 
 from openai import APIStatusError, AsyncOpenAI
 
-from .config import get_config
+from .config import PROVIDER_PRESETS, Connection, get_config
 from .helpers import strip_llm_artifacts
 from .tracing import trace_llm_call
 from .usage import current_usage
 
 logger = logging.getLogger(__name__)
 
-# ── single client cache ───────────────────────────────────────────────
+# (provider, model) picked for this run on the start page; replaces the default model only
+run_model: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "run_model", default=None
+)
 
-_client: AsyncOpenAI | None = None
-_client_cfg_key: str = ""
+# ── client cache ──────────────────────────────────────────────────────
+
+_clients: dict[tuple[str, str], AsyncOpenAI] = {}
 
 # Request parameters each model has rejected, learned from its 400 responses.
 _rejected_params: dict[str, set[str]] = {}
 _output_caps: dict[str, int] = {}
 
 
-def _get_client() -> AsyncOpenAI:
-    global _client, _client_cfg_key
-    cfg = get_config()
-    key = f"{cfg.base_url}:{cfg.api_key}"
-    if _client is None or _client_cfg_key != key:
-        # Retries are handled in chat(), where they are traced and paced.
-        _client = AsyncOpenAI(api_key=cfg.api_key, base_url=cfg.base_url, max_retries=0)
-        _client_cfg_key = key
-    return _client
+def _get_client(connection: Connection) -> AsyncOpenAI:
+    key = (connection.base_url, connection.api_key)
+    if key not in _clients:
+        _clients[key] = AsyncOpenAI(
+            # Local servers need no key, but the client refuses to start without one
+            api_key=connection.api_key or "none",
+            base_url=connection.base_url,
+            max_retries=0,  # retries are handled in chat(), where they are traced and paced
+        )
+    return _clients[key]
 
 
 def invalidate_client_cache() -> None:
     """Clear cached client so next call picks up config changes."""
-    global _client, _client_cfg_key, _limiter
-    _client = None
-    _client_cfg_key = ""
+    global _limiter
+    _clients.clear()
     _limiter = None
     _rejected_params.clear()
     _output_caps.clear()
+
+
+def resolve_model(role: str) -> tuple[str, str]:
+    """Return (provider, model) for a role.
+
+    A model or provider set for the role wins, then the run's choice, then the default.
+    """
+    cfg = get_config()
+    role_cfg = cfg.get_role(role)
+    if role_cfg.model:
+        return role_cfg.provider or cfg.provider, role_cfg.model
+    if role_cfg.provider and role_cfg.provider != cfg.provider:
+        preset = PROVIDER_PRESETS.get(role_cfg.provider)
+        return role_cfg.provider, preset.model if preset else ""
+    return run_model.get() or (cfg.provider, cfg.default_model)
+
+
+# Listed by some providers but unable to hold a text conversation
+_NOT_CHAT_RE = re.compile(
+    r"embed|tts|whisper|transcri|image|imagen|veo|audio|realtime|moderation|rerank|dall-e|live",
+    re.IGNORECASE,
+)
+
+
+async def list_models(provider: str) -> list[str]:
+    """Ask a provider which models the configured key can use."""
+    page = await _get_client(get_config().connect(provider)).with_options(timeout=15).models.list(
+        # Anthropic needs a version header and returns only 20 models by default
+        **({"extra_headers": {"anthropic-version": "2023-06-01"}, "extra_query": {"limit": 1000}}
+           if provider == "anthropic" else {})
+    )
+    ids = {m.id.removeprefix("models/") for m in page.data}  # Gemini prefixes its ids
+    return sorted(i for i in ids if not _NOT_CHAT_RE.search(i))
 
 
 # ── concurrency and rate pacing ───────────────────────────────────────
@@ -89,6 +127,7 @@ def _build_kwargs(
     temperature: float,
     max_tokens: int | None,
     reasoning_effort: str | None,
+    output_limit: int = 16000,
 ) -> dict[str, Any]:
     rejected = _rejected_params.get(model, set())
     kwargs: dict[str, Any] = {"model": model, "messages": messages}
@@ -96,7 +135,7 @@ def _build_kwargs(
     if "temperature" not in rejected and not re.search(r"gemini-([3-9]|\d{2})", model):
         kwargs["temperature"] = temperature
     if max_tokens is not None:
-        limit = min(max_tokens, _output_caps.get(model, get_config().max_output_tokens))
+        limit = min(max_tokens, _output_caps.get(model, output_limit))
         name = "max_completion_tokens" if "max_tokens" in rejected else "max_tokens"
         kwargs[name] = limit
     if reasoning_effort and "reasoning_effort" not in rejected:
@@ -165,10 +204,13 @@ async def chat(
 ) -> str:
     cfg = get_config()
     role_cfg = cfg.get_role(role)
-    client = _get_client()
+    provider, model = resolve_model(role)
+    if not model:
+        raise ValueError(f"No model is set for '{provider or cfg.base_url}'. Choose one in Settings.")
+    connection = cfg.connect(provider)
+    client = _get_client(connection)
     limiter = _get_limiter()
     temp = temperature if temperature is not None else role_cfg.temperature
-    model = role_cfg.model
 
     today = datetime.date.today().isoformat()
     date_prefix = (
@@ -185,11 +227,14 @@ async def chat(
     attempt = 0
     adaptations = 0
     while True:
-        kwargs = _build_kwargs(model, messages, temp, max_tokens, role_cfg.reasoning_effort)
+        kwargs = _build_kwargs(
+            model, messages, temp, max_tokens, role_cfg.reasoning_effort,
+            connection.max_output_tokens,
+        )
         record: dict[str, Any] = {
             "role": role,
             "messages": messages,
-            "provider": cfg.base_url,
+            "provider": provider or connection.base_url,
             "model": model,
             "temperature": kwargs.get("temperature"),
             "max_tokens": kwargs.get("max_tokens") or kwargs.get("max_completion_tokens"),

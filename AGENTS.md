@@ -56,7 +56,7 @@ TypedDict maintaining:
 
 ### Agent Roles (LLM Routing)
 
-6 roles. All share one OpenAI-compatible endpoint; each can use its own model and `reasoning_effort`:
+6 roles, each with an optional provider, model and `reasoning_effort` of its own:
 - `planner`, `splitter`, `subagent`, `evaluator`, `coordinator`, `reflection`
 
 Presets: gemini, openai, openrouter, anthropic, deepseek, or any `llm.base_url`

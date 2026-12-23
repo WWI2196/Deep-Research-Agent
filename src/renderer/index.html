@@ -41,8 +41,10 @@
             <span class="depth-hint" id="depth-hint">Balanced</span>
           </div>
           <div class="option-group">
-            <label>Model</label>
-            <span id="model-display" style="font-size:13px;color:var(--text-secondary);line-height:32px">Loading...</span>
+            <label for="run-model">Model</label>
+            <select id="run-provider" class="model-field" aria-label="Provider"></select>
+            <input id="run-model" class="model-field" type="text" list="run-models" autocomplete="off" title="Pick or type any model. Empty uses the default.">
+            <datalist id="run-models"></datalist>
           </div>
           <div class="option-group">
             <label>Language</label>

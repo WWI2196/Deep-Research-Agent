@@ -135,6 +135,13 @@ class FakeServices:
                           "total_tokens": prompt + len(content) // 4},
             }
 
+        @self.app.get("/v1/models")
+        async def models():
+            return {"object": "list", "data": [
+                {"id": i, "object": "model", "created": 0, "owned_by": "x"}
+                for i in ("models/fake", "other", "text-embedding-1", "fake-tts")
+            ]}
+
         @self.app.get("/search")
         async def search(q: str):
             self.search_hits[q] += 1

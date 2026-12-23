@@ -1,6 +1,7 @@
 // ── Input page ───────────────────────────────────────────────────
 
 let inputDepth = 2;
+let selectedProvider = '';
 let selectedModel = '';
 let outputLanguage = 'auto';
 let _selectedCollections = [];
@@ -24,7 +25,7 @@ async function startResearch() {
   if (_streamController) { _streamController.abort(); _streamController = null; }
 
   _streamController = startResearchStream(
-    query, inputDepth, selectedModel, _selectedCollections, outputLanguage,
+    query, inputDepth, selectedProvider, selectedModel, _selectedCollections, outputLanguage,
     (evt) => {
       if (evt.run_id && !store.get('currentRunId')) {
         store.set('currentRunId', evt.run_id);
@@ -85,15 +86,36 @@ function initInputPage() {
     document.getElementById('btn-start').disabled = false;
   });
 
+  const providerSelect = document.getElementById('run-provider');
+  const modelInput = document.getElementById('run-model');
   (async () => {
     try {
       const cfg = await fetchConfig();
-      selectedModel = cfg.default_model || '';
-      document.getElementById('model-display').textContent = selectedModel || 'No model configured';
-    } catch (e) {
-      document.getElementById('model-display').textContent = 'Unavailable';
+      // Only providers that can be used right now
+      const ready = cfg.providers.filter(p => p.api_key || !p.is_preset || p.name === cfg.provider);
+      if (!ready.some(p => p.name === selectedProvider)) {
+        selectedProvider = cfg.provider;
+        selectedModel = '';
+      }
+      providerSelect.innerHTML = providerOptions(ready, selectedProvider);
+      modelInput.value = selectedModel;
+      const modelOf = p => (p.name === cfg.provider ? cfg.default_model : p.default_model);
+      const showProviderModels = () => {
+        const provider = ready.find(p => p.name === selectedProvider);
+        modelInput.placeholder = modelOf(provider) || 'Type a model name';
+        loadModelOptions(selectedProvider, 'run-models');
+      };
+      on(providerSelect, 'change', () => {
+        selectedProvider = providerSelect.value;
+        selectedModel = modelInput.value = '';
+        showProviderModels();
+      });
+      showProviderModels();
+    } catch {
+      modelInput.placeholder = 'Settings unavailable';
     }
   })();
+  on(modelInput, 'input', () => { selectedModel = modelInput.value.trim(); });
 
   document.querySelectorAll('#depth-group .btn-option').forEach(btn => {
     on(btn, 'click', () => {
