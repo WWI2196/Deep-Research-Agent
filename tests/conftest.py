@@ -5,6 +5,7 @@ import tempfile
 
 _HOME = tempfile.mkdtemp(prefix="deep-research-tests-")
 os.environ["HOME"] = _HOME
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"  # keep a real key in .env out of the tests
 for name in list(os.environ):
     if name.startswith("LLM_") or name.endswith(("_API_KEY", "_MODEL")):
         del os.environ[name]
