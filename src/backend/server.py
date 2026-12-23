@@ -370,23 +370,34 @@ async def get_app_config():
     }
 
 
+def _same_address(a: str, b: str) -> bool:
+    return a.rstrip("/") == b.rstrip("/")
+
+
 @app.post("/api/config")
 async def update_config(request: ConfigUpdateRequest):
+    # config.yaml may name environment variables. A value from the page may not, or it could
+    # send any secret in the environment to the address it is saved with.
+    if "${" in request.model_dump_json():
+        raise HTTPException(400, "Environment variables like ${NAME} only work in config.yaml.")
     cfg = reload_config()
     provider = cfg.provider if request.provider is None else request.provider.strip().lower()
     # The settings page shows a masked key and sends it back unchanged
     api_key = request.api_key if request.api_key and "****" not in request.api_key else None
     base_url = (request.base_url or "").strip() or None
     if provider == cfg.provider:
-        cfg.api_key = api_key or cfg.api_key
+        # A saved key is never sent to an address it was not entered for
+        moved = base_url and not _same_address(base_url, cfg.base_url)
+        cfg.api_key = api_key or ("" if moved else cfg.api_key)
         cfg.base_url = base_url or cfg.base_url
     else:
         preset = PROVIDER_PRESETS.get(provider)
         entry = dict(cfg.providers.get(provider) or {})
+        known_url = entry.get("base_url") or (preset.base_url if preset else "")
+        if base_url and not _same_address(base_url, known_url):
+            entry.update(base_url=base_url, api_key="")
         if api_key:
             entry["api_key"] = api_key
-        if base_url and not (preset and base_url == preset.base_url):
-            entry["base_url"] = base_url
         if preset is None and not entry.get("base_url"):
             raise HTTPException(400, f"'{provider}' needs a base URL.")
         cfg.providers[provider] = entry

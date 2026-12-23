@@ -110,3 +110,38 @@ def test_saving_the_masked_key_keeps_the_real_one(write_config):
         assert "sk-1234567890abcdef" not in str(shown)
         client.post("/api/config", json=shown).raise_for_status()
     assert config.reload_config().api_key == "sk-1234567890abcdef"
+
+
+def test_saved_key_is_not_sent_to_a_new_address(write_config):
+    from fastapi.testclient import TestClient
+
+    from src.backend.server import app
+
+    write_config({
+        "llm": {"provider": "openai", "api_key": "openai-key-123"},
+        "providers": {"deepseek": {"api_key": "deepseek-key-123"}},
+    })
+    masked = "open****-123"
+    with TestClient(app) as client:
+        def save(**values):
+            client.post("/api/config", json={"api_key": masked, **values}).raise_for_status()
+            return config.reload_config()
+
+        assert save(base_url="https://api.openai.com/v1/").api_key == "openai-key-123"
+        assert save(base_url="https://other.example/v1").api_key == ""
+        assert save(provider="deepseek", base_url="https://other.example/v1").api_key == ""
+        assert save(base_url="https://third.example/v1", api_key="new-key").api_key == "new-key"
+
+
+def test_settings_page_cannot_read_environment_variables(monkeypatch, write_config):
+    from fastapi.testclient import TestClient
+
+    from src.backend.server import app
+
+    monkeypatch.setenv("SOME_SECRET", "hidden-value")
+    write_config({"llm": {"provider": "openai", "api_key": "k"}})
+    with TestClient(app) as client:
+        for values in ({"base_url": "https://x.example/${SOME_SECRET}"},
+                       {"roles": {"planner": {"model": "${SOME_SECRET}"}}}):
+            assert client.post("/api/config", json=values).status_code == 400
+    assert "SOME_SECRET" not in config.CONFIG_PATH.read_text()
