@@ -72,6 +72,8 @@ def _get_error_hint(error_msg: str) -> str:
         return "Invalid API key. Check your settings."
     if "403" in lower:
         return "Access denied. Your API key may lack permissions for this model."
+    if "503" in lower or "overloaded" in lower:
+        return "The provider is overloaded. Try again later, or choose another model."
     if "rate limit" in lower or "429" in lower:
         return "Rate limited. Will retry automatically."
     return ""

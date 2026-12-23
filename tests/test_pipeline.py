@@ -169,3 +169,13 @@ def test_failed_run_reports_why(services):
         response = client.post("/api/research/stream", json={"query": "Which?"})
     last = json.loads(response.text.splitlines()[-2][6:])
     assert last["type"] == "error" and "SearXNG" in last["error"]
+
+
+def test_failed_subtasks_report_the_cause(services):
+    from src.backend.server import app
+
+    services.fail_subagents = True
+    with TestClient(app) as client:
+        response = client.post("/api/research/stream", json={"query": "Which?", "depth": 1})
+    last = json.loads(response.text.splitlines()[-2][6:])
+    assert last["type"] == "error" and "key lacks access" in last["error"] and last["hint"]

@@ -23,7 +23,10 @@ from .prompts import COMPLIANCE_CHECK, DEEPEN_SECTION, SYNTHESIS
 logger = logging.getLogger(__name__)
 
 _SRC_RE = re.compile(r"\[src:\s*([^\]]*)\]")
-_URL_SPLIT_RE = re.compile(r"[;,\s]+(?=(?:https?|file|doc)://)")
+_URL_SPLIT_RE = re.compile(
+    r"[;,\s]+(?=(?:src:\s*)?(?:https?|file|doc)://)|[;,]?\s+(?=(?:src:\s*)?[\w-]+(?:\.[\w-]+)+/)"
+)
+_BARE_URL_RE = re.compile(r"[\w-]+(?:\.[\w-]+)+(?:/|$)")
 _END_MARKER = "<<END_OF_REPORT>>"
 
 # Sections that summarise the report. They are short and lightly cited by nature.
@@ -467,9 +470,9 @@ def _strip_existing_ref_sections(report: str) -> str:
 
 
 def _marker_urls(marker_body: str) -> list[str]:
-    """URLs in one [src: ...] marker. Models sometimes list several in one."""
-    urls = _URL_SPLIT_RE.split(marker_body.strip())
-    return [clean_url(u) for u in urls if u.startswith(("http://", "https://", "file://", "doc://"))]
+    """URLs in one [src: ...] marker. Models list several in one, or leave out the https://."""
+    parts = [re.sub(r"^src:\s*", "", p) for p in _URL_SPLIT_RE.split(marker_body.strip())]
+    return [clean_url(f"https://{p}" if _BARE_URL_RE.match(p) else p) for p in parts if p]
 
 
 def add_citations(

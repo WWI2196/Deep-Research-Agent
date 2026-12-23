@@ -33,3 +33,10 @@ def test_model_written_reference_list_is_replaced():
 def test_benchmark_format():
     report, _ = add_citations("X [src: https://b.org/2].", SOURCES, bench_format=True)
     assert "X [1]." in report and "page not read" not in report
+
+
+def test_url_without_scheme_is_still_cited():
+    body = "X [src: a.org/1, src: www.b.org/2]. Y [src: made up]."
+    report, stats = add_citations(body, SOURCES)
+    assert "X [^1][^2]. Y." in report
+    assert stats["removed_unknown"] == ["made up"]

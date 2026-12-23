@@ -293,6 +293,7 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
             depth_profile=depth_profile,
         )
         await _check_cancelled()
+        s["errors"] = list(results["failed"].values())
 
         # Consume gap_instructions for completed subtasks
         completed_ids = {r["subtask_id"] for r in results.get("raw", [])}
@@ -557,6 +558,9 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
         async def _synth_progress(done: int, total: int) -> None:
             await _emit({"type": "phase-update", "phase": "synthesize",
                    "message": f"Synthesizing reports... (deepening {done}/{total})"})
+
+        if not s["subagent_reports"] and s["errors"]:
+            raise RuntimeError(f"Every research subtask failed. {s['errors'][0]}")
 
         s["report"] = ""
         for attempt in range(max_retries + 1):

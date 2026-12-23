@@ -77,6 +77,12 @@ async def test_rate_limit_waits_as_told(scripted):
     assert client.sleeps == [7.0]
 
 
+async def test_wait_stated_in_the_message_is_used(scripted):
+    client = scripted(api_error(429, "Quota exceeded. Please retry in 48.5s."), "ok")
+    assert await llm.chat("planner", MESSAGES) == "ok"
+    assert client.sleeps == [49.5]
+
+
 async def test_bad_key_fails_at_once(scripted):
     client = scripted(api_error(401, "bad key"))
     with pytest.raises(APIStatusError):
@@ -114,4 +120,5 @@ def test_model_choice_order(write_config):
 
 def test_no_temperature_for_gemini_3():
     assert "temperature" not in llm._build_kwargs("gemini-3.8-flash", [], 0.2, None, None)
+    assert "temperature" not in llm._build_kwargs("gemini-helium", [], 0.2, None, None)
     assert "temperature" in llm._build_kwargs("gemini-2.5-flash", [], 0.2, None, None)

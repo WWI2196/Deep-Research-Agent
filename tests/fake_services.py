@@ -26,6 +26,7 @@ class FakeServices:
         self.reflection_scores = [0.9]
         self.thin_first_report = False
         self.search_status = 200
+        self.fail_subagents = False
         self._reports_written = 0
         self._reflections = 0
         self.app = FastAPI()
@@ -125,6 +126,8 @@ class FakeServices:
             body = await request.json()
             self.requests.append(body)
             messages = body["messages"]
+            if self.fail_subagents and "research sub-agent" in messages[0]["content"]:
+                return JSONResponse({"error": {"message": "key lacks access"}}, status_code=403)
             content = self._reply(messages[0]["content"], messages)
             prompt = sum(len(m["content"]) for m in messages) // 4
             return {

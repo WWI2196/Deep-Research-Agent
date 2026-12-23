@@ -132,7 +132,8 @@ def _build_kwargs(
     rejected = _rejected_params.get(model, set())
     kwargs: dict[str, Any] = {"model": model, "messages": messages}
     # Gemini 3+ deprecates sampling parameters and degrades below its default.
-    if "temperature" not in rejected and not re.search(r"gemini-([3-9]|\d{2})", model):
+    # Newer names may have no number (gemini-helium), so match all but 1.x and 2.x.
+    if "temperature" not in rejected and not re.search(r"gemini-(?![12]\.)", model):
         kwargs["temperature"] = temperature
     if max_tokens is not None:
         limit = min(max_tokens, _output_caps.get(model, output_limit))
@@ -179,6 +180,9 @@ def _retry_delay(exc: Exception, attempt: int) -> float:
             return min(60.0, float(exc.response.headers.get("retry-after", "")))
         except ValueError:
             pass
+        # Gemini states the wait only in the message: "Please retry in 48.4s."
+        if stated := re.search(r"retry in ([\d.]+)s", str(exc)):
+            return min(60.0, float(stated.group(1).rstrip(".")) + 1)
         if exc.status_code == 429:
             return min(60.0, 10.0 * 2**attempt) + random.uniform(0, 2)
     return 2.0 * 2**attempt + random.uniform(0, 1)
