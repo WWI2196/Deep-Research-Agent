@@ -8,13 +8,39 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from . import search as search_mod
-from .helpers import needs_continuation, strip_llm_artifacts
+from .evidence import select_passages
+from .helpers import (
+    canonical_url,
+    clean_url,
+    format_requirements,
+    needs_continuation,
+    strip_llm_artifacts,
+)
 from .llm import chat
 from .models import DepthProfile, get_depth_profile
-from .prompts import DEEPEN_SECTION, FAILURE_SUMMARY, SYNTHESIS
+from .prompts import COMPLIANCE_CHECK, DEEPEN_SECTION, SYNTHESIS
 
 logger = logging.getLogger(__name__)
+
+_SRC_RE = re.compile(r"\[src:\s*([^\]]*)\]")
+_URL_SPLIT_RE = re.compile(r"[;,\s]+(?=(?:https?|file|doc)://)")
+_END_MARKER = "<<END_OF_REPORT>>"
+
+# Sections that summarise the report. They are short and lightly cited by nature.
+_SUMMARY_HEADING_RE = re.compile(
+    r"summary|overview|introduction|conclusion|recommendation|摘要|概述|引言|总结|结论|建议|要約|結論",
+    re.IGNORECASE,
+)
+
+
+def _join_continuation(report: str, continuation: str) -> str:
+    """Append a continuation without breaking the sentence it picks up from."""
+    head, tail = report.rstrip(), continuation.strip()
+    starts_block = re.match(r"(#{1,6} |[-*] |\d+\. |\||```)", tail)
+    if starts_block or re.search(r"[.!?。！？:：|]$", head):
+        return f"{head}\n\n{tail}"
+    both_latin = head[-1:].isascii() and tail[:1].isascii()
+    return f"{head} {tail}" if both_latin and tail[:1].isalnum() else head + tail
 
 
 async def _continue_if_truncated(
@@ -59,7 +85,7 @@ async def _continue_if_truncated(
                     "role": "user",
                     "content": f"Continue this incomplete report from its cutoff point:\n\n...{tail}",
                 }],
-                max_tokens=4096,
+                max_tokens=8192,
             )
             continuation = strip_llm_artifacts(continuation)
             if not continuation or len(continuation.strip()) < 30:
@@ -68,7 +94,7 @@ async def _continue_if_truncated(
                     break
                 continue
 
-            report = report.rstrip() + "\n\n" + continuation.strip()
+            report = _join_continuation(report, continuation)
             tail_chars = 4000
         except Exception as e:
             lower = str(e).lower()
@@ -78,47 +104,6 @@ async def _continue_if_truncated(
             break
 
     return report.replace(end_marker, "").rstrip() if end_marker else report
-
-
-async def _generate_failure_summary(
-    user_query: str,
-    research_plan: str,
-    reports: list[str],
-    partial_report: str,
-    reason: str,
-    chat_fn=None,
-) -> str:
-    """Generate a compact failure summary for synthesis retry."""
-    if chat_fn is None:
-        chat_fn = chat
-
-    report_tail = partial_report[-3000:] if partial_report else "(synthesis not yet attempted)"
-    plan_tail = research_plan[:2000]
-
-    try:
-        response = await chat_fn(
-            role="coordinator",
-            messages=[{
-                "role": "user",
-                "content": FAILURE_SUMMARY.format(
-                    user_query=user_query,
-                    research_plan=plan_tail,
-                    reports_count=len(reports),
-                    partial_report=report_tail,
-                    reason=reason,
-                ),
-            }],
-            temperature=0.3,
-            max_tokens=800,
-        )
-        summary = response.strip()
-        return summary[:1000]
-    except Exception as e:
-        logger.warning("Failure summary generation failed: %s", e)
-        return (
-            f"The previous synthesis attempt was {reason}. "
-            "Focus on completing all remaining sections and producing a full report."
-        )
 
 
 def _score_paragraph(paragraph: str, index: int) -> int:
@@ -229,207 +214,120 @@ async def _verify_task_compliance(
     report: str,
     requirements: dict[str, Any],
     user_query: str,
-    output_language: str = "zh",
-    chat_fn=None,
+    reports: list[str],
+    output_language: str,
 ) -> str:
-    """Verify and augment report for task compliance.
-    
-    Uses LLM to check if the report satisfies all task requirements.
-    If requirements are missing, generates supplementary content.
-    """
-    if chat_fn is None:
-        chat_fn = chat
-    
-    if not requirements:
+    """Add one cited section if the report leaves a user requirement unanswered."""
+    requirements_text = format_requirements(requirements)
+    if not requirements_text:
         return report
-    
-    # Build requirements summary
-    req_summary = []
-    if requirements.get("core_objectives"):
-        req_summary.append(f"Core Objectives: {', '.join(requirements['core_objectives'])}")
-    if requirements.get("explicit_requirements"):
-        req_summary.append(f"Explicit Requirements: {', '.join(requirements['explicit_requirements'])}")
-    if requirements.get("scope_constraints"):
-        constraints = requirements["scope_constraints"]
-        constraint_strs = [f"{k}: {v}" for k, v in constraints.items() if v]
-        if constraint_strs:
-            req_summary.append(f"Scope Constraints: {', '.join(constraint_strs)}")
-    if requirements.get("sub_questions"):
-        req_summary.append(f"Sub-questions: {', '.join(requirements['sub_questions'])}")
-    
-    if not req_summary:
-        return report
-    
-    prompt = f"""\
-You are a task compliance auditor. Review this research report against the original task requirements.
 
-Original task: {user_query}
-
-Extracted requirements:
-{chr(10).join(req_summary)}
-
-Report excerpt (first 3000 chars):
-{report[:3000]}
-
-Task:
-1. Check if the report FULLY satisfies each requirement
-2. Identify any MISSING requirements or incomplete responses
-3. If requirements are missing, generate a brief supplementary section (300-500 words) that addresses them
-4. Focus especially on:
-   - Does it directly answer the user's primary question?
-   - Are comparisons/evaluations/recommendations/predictions explicit and clear?
-   - Are all scope constraints respected?
-   - Are all sub-questions answered?
-
-If the report is FULLY COMPLIANT, respond with exactly: COMPLIANT
-If there are gaps, respond with ONLY the supplementary content (no preamble, no "Supplementary section:" header)."""
-
+    evidence = select_passages("\n\n".join(reports), f"{user_query} {requirements_text}", 20000)
     try:
-        response = await chat_fn(
+        response = await chat(
             role="coordinator",
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=1500,
+            messages=[
+                {"role": "system", "content": COMPLIANCE_CHECK},
+                {"role": "user", "content": (
+                    f"User query: {user_query}\n\nRequirements:\n{requirements_text}\n\n"
+                    f"Output language: {output_language}\n\n"
+                    f"Report:\n{report[:80000]}\n\nEvidence:\n{evidence}"
+                )},
+            ],
+            temperature=0.2,
+            max_tokens=4000,
         )
-        response = response.strip()
-        
-        if "COMPLIANT" in response.upper() and len(response) < 50:
-            logger.info("Task compliance check passed")
-            return report
-        
-        if len(response) > 100:
-            logger.info("Task compliance gaps found, appending supplementary content (%d chars)", len(response))
-            # Append supplementary section
-            report += f"\n\n## 补充说明\n\n{response}\n"
-            return report
-        
-        return report
     except Exception as e:
         logger.warning("Task compliance verification failed: %s", e)
         return report
+
+    response = response.strip()
+    if not response.startswith("## ") or response.upper().startswith("COMPLIANT"):
+        logger.info("Task compliance check added nothing")
+        return report
+    # A long addition with no source would be the model filling the gap from memory.
+    if "[src:" not in response and len(response) > 600:
+        logger.warning("Discarded an uncited compliance section (%d chars)", len(response))
+        return report
+    return f"{report.rstrip()}\n\n{response}\n"
 
 
 async def synthesize_report(
     user_query: str,
     research_plan: str,
     reports: list[str],
-    failure_summary: str = "",
-    output_language: str = "zh",
+    output_language: str = "English",
     cancel_event=None,
     on_progress=None,
     requirements: dict[str, Any] | None = None,
     depth_profile: DepthProfile | None = None,
 ) -> str:
-    """Multi-pass LLM synthesis with explicit continuation on truncation.
+    """Write the final report from the subtask reports.
 
-    Strategy:
-    1. Generate main report with high max_tokens (16K)
-    2. If output lacks <<END_OF_REPORT>>, explicitly continue in sequential rounds
-    3. Fall back to concatenation only if synthesis completely fails
+    1. One synthesis call, continued if the output is cut off.
+    2. Expansion of the thinnest sections (depth 2-3).
+    3. A check that every user requirement is answered (depth 2-3).
+    Falls back to concatenating the subtask reports if synthesis fails.
     """
     if depth_profile is None:
         depth_profile = get_depth_profile(2)
 
     valid_reports = [r for r in reports if r and len(r.strip()) > 100]
     if not valid_reports:
-        return f"# Research Report: {user_query}\n\n## Introduction\n\nNo research findings were collected.\n"
+        raise RuntimeError("No subtask produced a report, so there is nothing to write from.")
 
     try:
         plan = json.loads(research_plan)
     except (json.JSONDecodeError, TypeError):
         plan = {}
     methodology = plan.get("methodology", "")
-    output_structure = json.dumps(plan.get("output_structure", []))
-
-    # Pre-extract all inline citations from sub-agent reports for later recovery
-    _src_pattern = re.compile(r'\[src:\s*((?:https?://|file://)[^\]]+)\]')
-    _all_subagent_citations: set[str] = set()
-    for r in valid_reports:
-        _all_subagent_citations.update(_src_pattern.findall(r))
-    logger.info("Pre-extracted %d unique citations from sub-agent reports", len(_all_subagent_citations))
+    structure = plan.get("output_structure") or []
+    outline = "\n".join(f"- {h}" for h in structure) if isinstance(structure, list) else structure
 
     max_input_chars = depth_profile.max_input_chars
-    report_input = _trim_reports_by_whole(valid_reports, max_input_chars)
-
     final_report = ""
     for attempt in range(3):
+        report_input = _trim_reports_by_whole(valid_reports, max_input_chars)
         try:
-            # Main synthesis call — high max_tokens for a comprehensive report
-            failure_block = (
-                f"\n\nNote from previous attempt:\n{failure_summary}"
-                if failure_summary else ""
-            )
-
             result = await chat(
                 role="coordinator",
-                messages=[{
-                    "role": "system",
-                    "content": SYNTHESIS.format(
-                        user_query=user_query,
-                        methodology=methodology,
-                        output_language=output_language,
-                        output_structure=output_structure,
-                        subagent_reports=report_input,
-                        failure_summary=failure_block,
-                    ),
-                }],
+                messages=[
+                    {"role": "system", "content": SYNTHESIS},
+                    {"role": "user", "content": (
+                        f"User query: {user_query}\n\n"
+                        f"User requirements:\n{format_requirements(requirements)}\n\n"
+                        f"Output language: {output_language}\n\n"
+                        f"Expected structure:\n{outline}\n\n"
+                        f"Research approach: {methodology}\n\n"
+                        f"Sub-agent reports:\n{report_input}"
+                    )},
+                ],
                 max_tokens=30000,
             )
-
-            # Strip leaked thinking/tool-call artifacts from LLM output
-            result = strip_llm_artifacts(result)
-
-            # If truncated, explicitly continue until marker appears or no more truncation
-            result = await _continue_if_truncated(
-                result, user_query, end_marker="<<END_OF_REPORT>>",
-                max_rounds=depth_profile.continuation_max_rounds,
-                cancel_event=cancel_event,
-            )
-
-            # Remove any stray end markers and deduplicate headings
-            result = result.replace("<<END_OF_REPORT>>", "").strip()
-            result = _deduplicate_consecutive_headings(result)
-
-            if len(result) > 1000:
-                final_report = result
-                break
-
-            logger.warning("Synthesis attempt %d too short (%d chars), retrying...",
-                         attempt + 1, len(result))
-            max_input_chars = int(max_input_chars * 0.7)
-            report_input = _trim_reports_by_whole(valid_reports, max_input_chars)
-
         except Exception as e:
-            lower = str(e).lower()
-            if "400" in lower or "too long" in lower or "max" in lower:
-                max_input_chars = int(max_input_chars * 0.6)
-                report_input = _trim_reports_by_whole(valid_reports, max_input_chars)
-                logger.warning("Synthesis attempt %d context error, reducing to %d chars",
-                             attempt + 1, max_input_chars)
-                continue
             logger.warning("Synthesis attempt %d failed: %s", attempt + 1, e)
+            if any(t in str(e).lower() for t in ("too long", "context", "token")):
+                max_input_chars = int(max_input_chars * 0.6)
+            continue
 
-    if len(final_report) < 1000:
-        logger.warning("All synthesis attempts failed or short, falling back to concatenation")
-        cleaned = [re.sub(r'\[[a-z0-9]+_[a-z0-9_]+\]\s*', '', r) for r in valid_reports]
-        body = "\n\n".join(cleaned)
-        final_report = (
-            f"# Research Report: {user_query}\n\n"
-            f"## Introduction\n\n{methodology}\n\n"
-            f"{body}\n\n"
-            f"## Conclusions\n\nKey findings are presented in the sections above.\n"
+        result = strip_llm_artifacts(result)
+        result = await _continue_if_truncated(
+            result, user_query, end_marker=_END_MARKER,
+            max_rounds=depth_profile.continuation_max_rounds,
+            cancel_event=cancel_event,
         )
+        result = _deduplicate_consecutive_headings(result.replace(_END_MARKER, "").strip())
+        if len(result) > 1000:
+            final_report = result
+            break
+        logger.warning("Synthesis attempt %d too short (%d chars)", attempt + 1, len(result))
 
-    # Log how many citations survived synthesis
-    _survived = set(_src_pattern.findall(final_report))
-    _dropped = _all_subagent_citations - _survived
-    if _dropped:
-        logger.warning("Synthesis dropped %d/%d citations; will recover in add_citations",
-                     len(_dropped), len(_all_subagent_citations))
-    else:
-        logger.info("All %d pre-extracted citations survived synthesis", len(_all_subagent_citations))
+    if not final_report:
+        logger.warning("All synthesis attempts failed, falling back to concatenation")
+        # Demote each report's headings so they nest under a single title
+        body = "\n\n".join(re.sub(r"^#", "##", r, flags=re.MULTILINE) for r in valid_reports)
+        return f"# {user_query}\n\n{body}\n"
 
-    # Deepen thin sections for analytical depth (depth 2-3 only)
     if depth_profile.deepen_thin_sections:
         final_report = await _deepen_thin_sections(
             final_report,
@@ -441,228 +339,96 @@ async def synthesize_report(
             depth_profile=depth_profile,
         )
 
-    # Verify task compliance and augment if needed (depth 2-3 only)
     if requirements and depth_profile.verify_compliance:
         final_report = await _verify_task_compliance(
-            final_report,
-            requirements,
-            user_query,
-            output_language=output_language,
+            final_report, requirements, user_query, valid_reports, output_language,
         )
 
     return final_report
-
-
-def _strip_heading_markers(text: str) -> str:
-    """Remove markdown heading markers (#) from the start of text."""
-    return re.sub(r'^#+\s*', '', text).strip()
 
 
 async def _deepen_thin_sections(
     report: str,
     reports: list[str],
     user_query: str,
-    output_language: str = "zh",
-    chat_fn=None,
+    output_language: str = "English",
     cancel_event=None,
     on_progress=None,
     depth_profile: DepthProfile | None = None,
 ) -> str:
-    """Identify thin sections and expand them with deeper analysis.
+    """Expand the weakest ``##`` sections with more evidence, each at most once.
 
-    A top-level section (## heading) is "thin" if its body text is below the
-    character threshold OR it contains fewer than the required inline citations.
-    Only the weakest sections are expanded to avoid runaway LLM calls.
-    Each section is deepened AT MOST ONCE.
+    A section is thin if it is short or has few citations. Summary and conclusion
+    sections are left alone.
     """
-    if chat_fn is None:
-        chat_fn = chat
     if depth_profile is None:
         depth_profile = get_depth_profile(2)
 
-    # Parse top-level sections only (## headings, not ###)
-    heading_pattern = re.compile(r'^(## [^#].*)$', re.MULTILINE)
-    parts = heading_pattern.split(report)
-    if not parts:
+    # parts = [preamble, heading, body, heading, body, ...]
+    parts = re.split(r"^(## [^#\n].*)$", report, flags=re.MULTILINE)
+    thin: list[tuple[int, int, int]] = []  # (citations, chars, index of heading)
+    for i in range(1, len(parts), 2):
+        body = parts[i + 1].strip()
+        if not body or _SUMMARY_HEADING_RE.search(parts[i]):
+            continue
+        citations = len(_SRC_RE.findall(body))
+        if (
+            len(body) < depth_profile.deepen_char_threshold
+            or citations < depth_profile.deepen_citation_threshold
+        ):
+            thin.append((citations, len(body), i))
+    thin = sorted(thin)[:depth_profile.deepen_max_sections]
+    if not thin:
         return report
 
-    # Identify thin sections at the ## level only
-    thin_sections: list[tuple[int, str, str]] = []  # (idx, heading, body)
-    deepened_headings: set[str] = set()
-    for i, part in enumerate(parts):
-        if part.startswith('## '):
-            heading = part.strip()
-            body = parts[i + 1] if i + 1 < len(parts) else ""
-            body_text = body.strip()
-            if not body_text:
-                continue
-            normalized_heading = _strip_heading_markers(heading)
-            if normalized_heading in deepened_headings:
-                continue
-            char_count = len(body_text)
-            citation_count = len(re.findall(r'\[src:\s*[^\]]+\]', body_text))
-            # Use depth profile thresholds
-            if char_count < depth_profile.deepen_char_threshold or citation_count < depth_profile.deepen_citation_threshold:
-                thin_sections.append((i, heading, body_text))
-                deepened_headings.add(normalized_heading)
-                logger.info(
-                    "Thin section detected: %s (%d chars, %d citations)",
-                    heading, char_count, citation_count,
-                )
+    logger.info("Deepening %d thin sections", len(thin))
+    evidence_pool = "\n\n".join(reports)
+    slots = asyncio.Semaphore(depth_profile.deepen_concurrency)
+    done = 0
 
-    # Cap deepening to the weakest sections based on depth profile
-    max_deepen = depth_profile.deepen_max_sections
-    total_thin = len(thin_sections)
-    if total_thin > max_deepen:
-        # Sort by (citation_count asc, char_count asc) — weakest first
-        thin_sections.sort(key=lambda x: (
-            len(re.findall(r'\[src:\s*[^\]]+\]', x[2])),
-            len(x[2]),
-        ))
-        thin_sections = thin_sections[:max_deepen]
-        logger.info(
-            "Limiting deepening to %d weakest of %d thin sections",
-            max_deepen, total_thin,
-        )
-
-    if not thin_sections:
-        logger.info("No thin sections detected; skipping deepening.")
-        return report
-
-    # Build a searchable evidence pool from all sub-agent reports
-    evidence_pool = "\n\n---\n\n".join(reports)
-
-    # Expand all thin sections in parallel with depth-aware concurrency
-    total = len(thin_sections)
-    _deepen_semaphore = asyncio.Semaphore(depth_profile.deepen_concurrency)
-
-    async def _expand_section(heading: str, body_text: str) -> str | None:
-        async with _deepen_semaphore:
+    async def _expand(i: int) -> None:
+        nonlocal done
+        heading, body = parts[i].strip(), parts[i + 1].strip()
+        async with slots:
             if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError("Research cancelled during synthesis deepening")
-            keywords = _extract_keywords(heading)
-            relevant_evidence = _extract_relevant_evidence(evidence_pool, keywords, max_chars=12000)
-            logger.info("Deepening section: %s", heading)
-            expanded = await chat_fn(
+            expanded = await chat(
                 role="coordinator",
                 messages=[{
                     "role": "system",
                     "content": DEEPEN_SECTION.format(
                         user_query=user_query,
                         section_title=heading,
-                        current_length=len(body_text),
-                        current_content=body_text,
-                        relevant_evidence=relevant_evidence,
+                        current_length=len(body),
+                        current_content=body,
+                        relevant_evidence=select_passages(
+                            evidence_pool, f"{heading} {body}", 12000,
+                        ),
                         output_language=output_language,
                     ),
                 }],
                 max_tokens=8000,
             )
-            expanded = strip_llm_artifacts(expanded)
-            expanded = expanded.strip().replace("<<END_OF_REPORT>>", "").strip()
-            if len(expanded) > len(body_text) * 1.3:
-                return expanded
-            logger.warning(
-                "Section %s expansion too small (%d -> %d chars), keeping original",
-                heading, len(body_text), len(expanded),
-            )
-            return None
+        expanded = expanded.replace(_END_MARKER, "").strip()
+        # Drop a repeated section heading and demote any other top-level ones
+        expanded = re.sub(r"^#{1,3} .*\n", "", expanded, count=1) if (
+            expanded.split("\n", 1)[0].lstrip("# ").strip() == heading.lstrip("# ").strip()
+        ) else expanded
+        expanded = re.sub(r"^#{1,2} ", "### ", expanded, flags=re.MULTILINE).strip()
+        if len(expanded) > len(body) * 1.3:
+            parts[i + 1] = f"\n\n{expanded}\n\n"
+        done += 1
+        if on_progress:
+            await on_progress(done, len(thin))
 
-    expansion_coros = [
-        _expand_section(heading, body_text)
-        for _, heading, body_text in thin_sections
-    ]
-    expansion_results = await asyncio.gather(*expansion_coros, return_exceptions=True)
+    outcomes = await asyncio.gather(*(_expand(i) for _, _, i in thin), return_exceptions=True)
+    for outcome in outcomes:
+        if isinstance(outcome, asyncio.CancelledError):
+            raise outcome
+        if isinstance(outcome, BaseException):
+            logger.warning("Deepening a section failed: %s", outcome)
 
-    if on_progress:
-        await on_progress(total, total)
-
-    # Apply expansions in reverse position order to avoid offset shifts
-    for (idx, heading, body_text), expanded in reversed(list(zip(thin_sections, expansion_results))):
-        if isinstance(expanded, Exception):
-            logger.warning("Deepening failed for section %s: %s", heading, expanded)
-            continue
-        if expanded is None:
-            continue
-
-        expanded_first_line_raw = next(
-            (line for line in expanded.split("\n") if line.strip()), ""
-        )
-        expanded_first_line = _strip_heading_markers(expanded_first_line_raw)
-        current_heading_text = _strip_heading_markers(heading)
-        if expanded_first_line == current_heading_text:
-            new_section = expanded
-        else:
-            new_section = heading + "\n\n" + expanded
-
-        heading_pos = report.find(heading)
-        if heading_pos == -1:
-            logger.warning("Could not find section %s in report for replacement", heading)
-            continue
-        next_heading_match = heading_pattern.search(
-            report, heading_pos + len(heading)
-        )
-        section_end = next_heading_match.start() if next_heading_match else len(report)
-        report = report[:heading_pos] + new_section.rstrip() + "\n\n" + report[section_end:]
-        logger.info(
-            "Section %s deepened: %d -> %d chars",
-            heading, len(body_text), len(expanded),
-        )
-
-    # Deepening may introduce duplicate headings (e.g. LLM re-emits the
-    # section heading inside expanded content). Clean them up before returning.
-    return _deduplicate_consecutive_headings(report)
-
-
-def _extract_keywords(heading: str) -> list[str]:
-    """Extract meaningful keywords from a section heading for evidence matching."""
-    # Strip markdown heading markers and common stop words
-    text = re.sub(r'^#+\s*', '', heading)
-    # Remove punctuation and split
-    words = re.findall(r'[一-鿿\w]+', text)
-    # Filter out very short words and common stop words
-    stop_words = {"the", "and", "of", "in", "to", "a", "for", "on", "with", "as", "is", "are", "的", "与", "及", "在", "为"}
-    keywords = [w for w in words if len(w) > 1 and w.lower() not in stop_words]
-    return keywords[:8]
-
-
-def _extract_relevant_evidence(evidence_pool: str, keywords: list[str], max_chars: int = 12000) -> str:
-    """Extract paragraphs from evidence pool that contain at least one keyword."""
-    paragraphs = [p for p in evidence_pool.split("\n\n") if p.strip()]
-    scored: list[tuple[str, int]] = []
-    for para in paragraphs:
-        score = sum(1 for kw in keywords if kw.lower() in para.lower())
-        # Boost paragraphs with citations and data
-        if "[src:" in para:
-            score += 2
-        if re.search(r'\b\d{4}\b|\b\d+\.\d+', para):
-            score += 1
-        if score > 0:
-            scored.append((para, score))
-
-    # Sort by relevance score descending
-    scored.sort(key=lambda x: x[1], reverse=True)
-
-    # Greedy select top paragraphs up to max_chars
-    result_parts: list[str] = []
-    current_len = 0
-    for para, _ in scored:
-        if current_len + len(para) + 2 > max_chars:
-            break
-        result_parts.append(para)
-        current_len += len(para) + 2
-
-    return "\n\n".join(result_parts) if result_parts else "(No highly relevant evidence found)"
-
-
-def _normalize_url(url: str) -> str:
-    """Clean URL: strip trailing punctuation, anchors, and query fragment markers."""
-    url = url.strip().rstrip(".,;:!?)]}")
-    # Strip #:~:text= anchors that trafilatura can't handle
-    cut = url.find("#:~:text=")
-    if cut != -1:
-        url = url[:cut]
-    return url
+    return _deduplicate_consecutive_headings("".join(parts))
 
 
 def _domain_from_url(url: str) -> str:
@@ -675,41 +441,6 @@ def _domain_from_url(url: str) -> str:
         return domain or url[:60]
     except Exception:
         return url[:60]
-
-
-async def _verify_citation_urls(urls: list[str]) -> dict[str, bool]:
-    """Concurrently check which URLs are accessible via Crawl4AI.
-
-    Returns {url: True/False} — True if content was successfully extracted.
-    """
-    if not urls:
-        return {}
-
-    semaphore = asyncio.Semaphore(8)
-    results: dict[str, bool] = {}
-
-    async def _check_one(url: str) -> tuple[str, bool]:
-        async with semaphore:
-            if url.startswith("file://"):
-                # Document library sources are always trusted; skip liveness check
-                return url, True
-            try:
-                text = await asyncio.wait_for(
-                    search_mod.extract_async(url),
-                    timeout=15,
-                )
-                return url, text is not None
-            except Exception:
-                return url, False
-
-    tasks = [_check_one(u) for u in urls]
-    gathered = await asyncio.gather(*tasks)
-    for url, ok in gathered:
-        results[url] = ok
-
-    accessible = sum(1 for v in results.values() if v)
-    logger.info("Citation check: %d/%d URLs accessible", accessible, len(urls))
-    return results
 
 
 # Patterns to strip existing reference/source sections added by LLMs
@@ -735,80 +466,86 @@ def _strip_existing_ref_sections(report: str) -> str:
     return report.rstrip()
 
 
-async def add_citations(
+def _marker_urls(marker_body: str) -> list[str]:
+    """URLs in one [src: ...] marker. Models sometimes list several in one."""
+    urls = _URL_SPLIT_RE.split(marker_body.strip())
+    return [clean_url(u) for u in urls if u.startswith(("http://", "https://", "file://", "doc://"))]
+
+
+def add_citations(
     report: str, sources: list[dict[str, Any]],
     bench_format: bool = False,
-) -> tuple[str, dict[str, bool]]:
-    """Rule-based citation: parse [src: <url>] markers, number them, generate References.
+) -> tuple[str, dict[str, Any]]:
+    """Rule-based citation: number the [src: <url>] markers and generate References.
+
+    Only URLs the research actually returned are allowed. A marker with any other
+    URL was made up or garbled by the model and is removed. A source cited more
+    than once in a paragraph keeps its last marker only.
 
     Args:
         bench_format: If True, use `[n]` instead of `[^n]` for compatibility with
             DeepResearch-Bench FACT evaluation (which expects `[15]` style citations).
 
-    Returns (cited_report, verification_map) where verification_map is {url: accessible_bool}.
+    Returns (cited_report, stats) where stats counts cited sources, how many of those
+    were opened in full, and the unknown URLs that were removed.
     """
-    report = re.sub(r'\[[a-z0-9]+_[a-z0-9_]+\]\s*', '', report)
+    report = re.sub(r"\[[a-z0-9]+_[a-z0-9_]+\]\s*", "", report)
     report = _strip_existing_ref_sections(report)
+    known = {canonical_url(s["url"]): s for s in sources if s.get("url")}
+    numbers: dict[str, int] = {}
+    unknown: set[str] = set()
 
-    src_pattern = re.compile(r'\[src:\s*((?:https?://|file://)[^\]]+)\]')
-    raw_matches = src_pattern.findall(report)
+    def _cite_paragraph(paragraph: str) -> str:
+        keys_per_marker: list[list[str]] = []
+        for match in _SRC_RE.finditer(paragraph):
+            keys = []
+            for url in _marker_urls(match.group(1)):
+                key = canonical_url(url)
+                if key in known:
+                    keys.append(key)
+                    numbers.setdefault(key, len(numbers) + 1)
+                else:
+                    unknown.add(url)
+            keys_per_marker.append(keys)
+        remaining = [k for keys in keys_per_marker for k in keys]
 
-    if not raw_matches:
-        logger.info("No [src: url] markers found; append source list")
-        return _append_source_list(report, sources), {}
+        def _replace(_match: re.Match[str]) -> str:
+            out = ""
+            for key in keys_per_marker.pop(0):
+                remaining.remove(key)
+                if key not in remaining:
+                    out += f"[{numbers[key]}]" if bench_format else f"[^{numbers[key]}]"
+            return out
 
-    # Normalize and deduplicate URLs
-    seen: dict[str, int] = {}
-    normalized_map: dict[str, str] = {}  # raw -> normalized
-    for url in raw_matches:
-        clean = _normalize_url(url)
-        normalized_map[url] = clean
-        if clean not in seen:
-            seen[clean] = len(seen) + 1
+        cited = _SRC_RE.sub(_replace, paragraph)
+        # Close the gap a removed marker leaves before punctuation
+        return re.sub(r"(?<=\S) +(?=[.,;:。，；：](?:\s|$))", "", cited)
 
-    def _replace_src(match):
-        raw = match.group(1).strip()
-        clean = normalized_map.get(raw, _normalize_url(raw))
-        idx = seen.get(clean)
-        if not idx:
-            return match.group(0)
-        return f"[{idx}]" if bench_format else f"[^{idx}]"
+    # Table rows and list items stand on their own, so each line counts as a paragraph there.
+    cited_report = "\n".join(_cite_paragraph(line) for line in report.split("\n"))
+    if unknown:
+        logger.warning("Removed citations to %d unknown URLs: %s", len(unknown), sorted(unknown)[:5])
 
-    cited_report = src_pattern.sub(_replace_src, report)
+    stats = {
+        "cited": len(numbers),
+        "opened": sum(bool(known[k].get("opened")) for k in numbers),
+        "removed_unknown": sorted(unknown),
+    }
+    if not numbers:
+        logger.info("No usable [src: url] markers found; append source list")
+        return _append_source_list(cited_report, sources), stats
 
-    # ── Cleanup: strip any remaining [src: ...] markers that lack a valid URL ──
-    orphan_pattern = re.compile(r'\[src:\s*[^\]]+\]')
-    orphan_count = len(orphan_pattern.findall(cited_report))
-    if orphan_count:
-        logger.warning("Stripped %d orphaned [src: ...] markers (no valid URL)", orphan_count)
-        cited_report = orphan_pattern.sub('', cited_report)
-        # Collapse multiple spaces left behind
-        cited_report = re.sub(r' {2,}', ' ', cited_report)
-
-    # Build source lookup
-    source_by_url: dict[str, dict[str, Any]] = {}
-    for s in sources:
-        u = _normalize_url(s.get("url", ""))
-        if u and u not in source_by_url:
-            source_by_url[u] = s
-
-    # Build References section — one per line, clean numbered layout
-    refs = "\n\n## References\n\n"
-    for url, idx in sorted(seen.items(), key=lambda x: x[1]):
-        src = source_by_url.get(url, {})
-        title = src.get("title", "") or _domain_from_url(url)
-        if url.startswith("file://"):
-            refs += f"{idx}. 📄 {title}\n\n"
-        else:
-            refs += f"{idx}. [{title}]({url})\n\n"
-
-    cited_report += refs.rstrip() + "\n"
-
-    # URL verification temporarily disabled — trafilatura liveness check was too strict
-    all_urls = list(seen.keys())
-    verification = {url: True for url in all_urls}
-
-    return cited_report, verification
+    lines = []
+    for key, number in numbers.items():
+        source = known[key]
+        url = source["url"]
+        title = (source.get("title") or _domain_from_url(url)).replace("[", "(").replace("]", ")")
+        is_document = url.startswith(("file://", "doc://"))
+        entry = f"{number}. 📄 {title}" if is_document else f"{number}. [{title}]({url})"
+        if not bench_format and not source.get("opened"):
+            entry += " *(search preview only, page not read)*"
+        lines.append(entry)
+    return cited_report + "\n\n## References\n\n" + "\n\n".join(lines) + "\n", stats
 
 
 def _append_source_list(report: str, sources: list[dict[str, Any]]) -> str:
@@ -823,7 +560,7 @@ def _append_source_list(report: str, sources: list[dict[str, Any]]) -> str:
             continue
         seen_urls.add(url)
         title = s.get("title", "Source") or _domain_from_url(url)
-        if url.startswith("file://"):
+        if url.startswith(("file://", "doc://")):
             doc_sources.append((title, url))
         else:
             web_sources.append((title, url))

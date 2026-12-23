@@ -82,7 +82,8 @@ def init_db() -> None:
             iterations INTEGER DEFAULT 0,
             started_at INTEGER NOT NULL,
             completed_at INTEGER,
-            report_path TEXT
+            report_path TEXT,
+            usage TEXT
         );
         CREATE TABLE IF NOT EXISTS checkpoints (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -155,6 +156,9 @@ def init_db() -> None:
             latency_ms INTEGER,
             retry_attempt INTEGER DEFAULT 0,
             error TEXT,
+            prompt_tokens INTEGER DEFAULT 0,
+            completion_tokens INTEGER DEFAULT 0,
+            cached_tokens INTEGER DEFAULT 0,
             created_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS trace_logs (
@@ -174,13 +178,19 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_trace_logs_phase ON trace_logs(phase);
         CREATE INDEX IF NOT EXISTS idx_trace_logs_event_type ON trace_logs(event_type);
     """)
-    # Migrate existing databases: add phase column if missing
-    try:
-        conn.execute("ALTER TABLE llm_calls ADD COLUMN phase TEXT")
-    except Exception:
-        pass
+    # Migrate existing databases: add columns introduced after the first release
+    for table, column in (
+        ("llm_calls", "phase TEXT"),
+        ("llm_calls", "prompt_tokens INTEGER DEFAULT 0"),
+        ("llm_calls", "completion_tokens INTEGER DEFAULT 0"),
+        ("llm_calls", "cached_tokens INTEGER DEFAULT 0"),
+        ("runs", "usage TEXT"),
+    ):
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+        except sqlite3.OperationalError:
+            pass  # already there
     conn.commit()
-
 
 
 async def persist_run(run_id: str, query: str, provider: str, model: str) -> None:
@@ -197,12 +207,14 @@ async def update_run_status(
     total_reports: int = 0,
     iterations: int = 0,
     report_path: str = "",
+    usage: dict[str, Any] | None = None,
 ) -> None:
     # Only set completed_at for terminal states; otherwise preserve existing value.
     completed_at = int(time.time()) if status in ("completed", "cancelled", "failed") else None
     await _write_async(lambda conn: conn.execute(
-        "UPDATE runs SET status=?, total_sources=?, total_reports=?, iterations=?, completed_at=COALESCE(?, completed_at), report_path=? WHERE run_id=?",
-        (status, total_sources, total_reports, iterations, completed_at, report_path, run_id),
+        "UPDATE runs SET status=?, total_sources=?, total_reports=?, iterations=?, completed_at=COALESCE(?, completed_at), report_path=?, usage=COALESCE(?, usage) WHERE run_id=?",
+        (status, total_sources, total_reports, iterations, completed_at, report_path,
+         json.dumps(usage) if usage else None, run_id),
     ))
 
 
@@ -246,6 +258,8 @@ async def delete_run(run_id: str) -> bool:
         conn.execute("DELETE FROM checkpoints WHERE run_id=?", (run_id,))
         conn.execute("DELETE FROM sources WHERE run_id=?", (run_id,))
         conn.execute("DELETE FROM subagent_reports WHERE run_id=?", (run_id,))
+        conn.execute("DELETE FROM llm_calls WHERE run_id=?", (run_id,))
+        conn.execute("DELETE FROM trace_logs WHERE run_id=?", (run_id,))
         cursor = conn.execute("DELETE FROM runs WHERE run_id=?", (run_id,))
         deleted = cursor.rowcount > 0
 
@@ -285,7 +299,7 @@ def get_latest_checkpoint(run_id: str) -> dict[str, Any] | None:
     """Get the most recent checkpoint for a run (phase + state_json)."""
     conn = _get_conn()
     row = conn.execute(
-        "SELECT phase, state FROM checkpoints WHERE run_id=? ORDER BY created_at DESC LIMIT 1",
+        "SELECT phase, state FROM checkpoints WHERE run_id=? ORDER BY created_at DESC, id DESC LIMIT 1",
         (run_id,),
     ).fetchone()
 
@@ -460,14 +474,18 @@ async def persist_llm_call(
     temperature: float | None = None,
     max_tokens: int | None = None,
     phase: str = "llm",
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    cached_tokens: int = 0,
 ) -> None:
     await _write_async(lambda conn: conn.execute(
         """
         INSERT INTO llm_calls
-        (run_id, call_id, role, provider, model, temperature, max_tokens, messages, response, latency_ms, retry_attempt, error, phase, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (run_id, call_id, role, provider, model, temperature, max_tokens, messages, response, latency_ms, retry_attempt, error, phase, prompt_tokens, completion_tokens, cached_tokens, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (run_id, call_id, role, provider, model, temperature, max_tokens, messages, response, latency_ms, retry_attempt, error, phase, int(time.time())),
+        (run_id, call_id, role, provider, model, temperature, max_tokens, messages, response, latency_ms, retry_attempt, error, phase,
+         prompt_tokens, completion_tokens, cached_tokens, int(time.time())),
     ))
 
 
@@ -564,7 +582,7 @@ def get_run_timeline(run_id: str, limit: int = 3000) -> list[dict[str, Any]]:
             'llm_call' as type,
             'info' as level,
             'LLM call [' || role || '] ' || CASE WHEN error IS NULL OR error='' THEN 'success' ELSE 'error' END as message,
-            json_object('role', role, 'model', model, 'provider', provider, 'temperature', temperature, 'max_tokens', max_tokens, 'retry_attempt', retry_attempt, 'error', error, 'messages_preview', substr(messages, 1, 500), 'response_preview', substr(response, 1, 500)) as details,
+            json_object('role', role, 'model', model, 'provider', provider, 'temperature', temperature, 'max_tokens', max_tokens, 'retry_attempt', retry_attempt, 'error', error, 'prompt_tokens', prompt_tokens, 'completion_tokens', completion_tokens, 'cached_tokens', cached_tokens, 'messages_preview', substr(messages, 1, 500), 'response_preview', substr(response, 1, 500)) as details,
             role,
             model,
             latency_ms,

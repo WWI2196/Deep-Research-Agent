@@ -16,6 +16,36 @@ load_dotenv()
 CONFIG_DIR = Path.home() / ".deep-research"
 CONFIG_PATH = CONFIG_DIR / "config.yaml"
 
+
+
+@dataclass(frozen=True)
+class ProviderPreset:
+    """Connection defaults for a provider's OpenAI-compatible endpoint."""
+
+    base_url: str
+    key_env: tuple[str, ...]
+    model: str
+    max_output_tokens: int = 16000
+
+
+# Checked in this order when a provider key is set but no provider is named.
+PROVIDER_PRESETS: dict[str, ProviderPreset] = {
+    "gemini": ProviderPreset(
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+        ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "gemini-3.8-flash", 60000,
+    ),
+    "openai": ProviderPreset("https://api.openai.com/v1", ("OPENAI_API_KEY",), "gpt-4o"),
+    "openrouter": ProviderPreset(
+        "https://openrouter.ai/api/v1", ("OPENROUTER_API_KEY",), "anthropic/claude-sonnet-4",
+    ),
+    "anthropic": ProviderPreset(
+        "https://api.anthropic.com/v1/", ("ANTHROPIC_API_KEY",), "claude-sonnet-5-6", 32000,
+    ),
+    "deepseek": ProviderPreset(
+        "https://api.deepseek.com", ("DEEPSEEK_API_KEY",), "deepseek-chat", 8000,
+    ),
+}
+
 ROLES = ["planner", "splitter", "scaler", "subagent", "evaluator", "coordinator", "reflection", "citation"]
 
 
@@ -23,6 +53,14 @@ ROLES = ["planner", "splitter", "scaler", "subagent", "evaluator", "coordinator"
 class RoleConfig:
     model: str
     temperature: float = 0.2
+    # Optional thinking budget (e.g. "low"); omitted from the request when unset.
+    reasoning_effort: str | None = None
+
+    def to_dict(self) -> dict[str, str]:
+        out = {"model": self.model}
+        if self.reasoning_effort:
+            out["reasoning_effort"] = self.reasoning_effort
+        return out
 
 
 @dataclass
@@ -39,7 +77,16 @@ class AppConfig:
     source_type_quotas: dict[str, int] = field(default_factory=lambda: {"document": 3, "web": 8})
     min_source_per_type: dict[str, int] = field(default_factory=lambda: {"document": 1, "web": 2})
     log_level: str = "info"
-    output_language: str = "zh"
+    output_language: str = "auto"
+    # LLM request limits
+    max_output_tokens: int = 16000
+    max_concurrent_llm: int = 8
+    requests_per_minute: int = 0  # 0 = no pacing
+    # USD per million tokens, e.g. {"my-model": {"input": 1.0, "output": 4.0}}
+    prices: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Document library
+    embedding_model: str = "BAAI/bge-small-zh-v1.5"
+    contextual_chunks: bool = False
     roles: dict[str, RoleConfig] = field(default_factory=dict)
     agentic_rag_enabled: bool = True
 
@@ -63,10 +110,7 @@ class AppConfig:
             "log_level": self.log_level,
             "output_language": self.output_language,
             "agentic_rag_enabled": self.agentic_rag_enabled,
-            "roles": {
-                name: {"model": rc.model}
-                for name, rc in self.roles.items()
-            },
+            "roles": {name: rc.to_dict() for name, rc in self.roles.items()},
         }
 
 
@@ -97,29 +141,45 @@ def _load_yaml_config() -> dict:
     return _resolve(raw)
 
 
+def _llm_section(yaml_cfg: dict) -> dict:
+    """Return the ``llm:`` settings, accepting the older providers/default layout."""
+    llm_cfg = yaml_cfg.get("llm") or {}
+    if llm_cfg:
+        return llm_cfg
+    default = yaml_cfg.get("default") or {}
+    provider = default.get("provider", "")
+    provider_cfg = (yaml_cfg.get("providers") or {}).get(provider) or {}
+    return {
+        "provider": provider,
+        "model": default.get("model", ""),
+        "api_key": provider_cfg.get("api_key", ""),
+        "base_url": provider_cfg.get("base_url", ""),
+    }
+
+
 def load_config() -> AppConfig:
     yaml_cfg = _load_yaml_config()
-    llm_cfg = yaml_cfg.get("llm", {}) or {}
+    llm_cfg = _llm_section(yaml_cfg)
 
-    base_url = (
-        os.getenv("LLM_BASE_URL")
-        or llm_cfg.get("base_url", "")
-        or "https://api.openai.com/v1"
-    )
-    api_key = (
-        os.getenv("LLM_API_KEY")
-        or llm_cfg.get("api_key", "")
-    )
-    default_model = (
-        os.getenv("LLM_MODEL")
-        or llm_cfg.get("model", "")
-        or "gpt-4o"
-    )
+    explicit_key = os.getenv("LLM_API_KEY") or llm_cfg.get("api_key") or ""
+    explicit_url = os.getenv("LLM_BASE_URL") or llm_cfg.get("base_url") or ""
+    provider = (os.getenv("LLM_PROVIDER") or llm_cfg.get("provider") or "").lower()
+    if not provider and not explicit_key and not explicit_url:
+        provider = next(
+            (name for name, p in PROVIDER_PRESETS.items() if any(map(os.getenv, p.key_env))), "",
+        )
+    if provider and provider not in PROVIDER_PRESETS and not explicit_url:
+        raise ValueError(
+            f"Unknown LLM provider '{provider}'. Use one of {', '.join(PROVIDER_PRESETS)}, "
+            "or set llm.base_url for another OpenAI-compatible endpoint."
+        )
+    preset = PROVIDER_PRESETS.get(provider, PROVIDER_PRESETS["openai"])
 
-    if isinstance(base_url, str):
-        base_url = _resolve_env_vars(base_url)
-    if isinstance(api_key, str):
-        api_key = _resolve_env_vars(api_key)
+    base_url = explicit_url or preset.base_url
+    # A provider's key is only ever sent to that provider's own endpoint.
+    env_key = next(filter(None, map(os.getenv, preset.key_env)), "")
+    api_key = explicit_key or (env_key if base_url == preset.base_url else "")
+    default_model = os.getenv("LLM_MODEL") or llm_cfg.get("model") or preset.model
 
     research_yaml = yaml_cfg.get("research", {}) or {}
 
@@ -174,8 +234,26 @@ def load_config() -> AppConfig:
         output_language=(
             os.getenv("OUTPUT_LANGUAGE")
             or research_yaml.get("output_language", "")
-            or "zh"
+            or "auto"
         ).lower(),
+        max_output_tokens=int(
+            os.getenv("MAX_OUTPUT_TOKENS")
+            or llm_cfg.get("max_output_tokens")
+            or preset.max_output_tokens
+        ),
+        max_concurrent_llm=max(1, int(
+            os.getenv("MAX_CONCURRENT_LLM") or llm_cfg.get("max_concurrent") or 8
+        )),
+        requests_per_minute=int(
+            os.getenv("LLM_REQUESTS_PER_MINUTE") or llm_cfg.get("requests_per_minute") or 0
+        ),
+        prices=llm_cfg.get("prices") or {},
+        embedding_model=(
+            os.getenv("EMBEDDING_MODEL")
+            or (yaml_cfg.get("library") or {}).get("embedding_model")
+            or "BAAI/bge-small-zh-v1.5"
+        ),
+        contextual_chunks=(yaml_cfg.get("library") or {}).get("contextual_chunks", False) is True,
         agentic_rag_enabled=(
             os.getenv("AGENTIC_RAG_ENABLED", "").lower() in ("1", "true", "yes")
             or research_yaml.get("agentic_rag_enabled", False) is True
@@ -185,9 +263,11 @@ def load_config() -> AppConfig:
     yaml_roles = yaml_cfg.get("roles", {}) or {}
     for role in ROLES:
         env_pfx = role.upper()
-        model = os.getenv(f"{env_pfx}_MODEL") or yaml_roles.get(role, {}).get("model")
-        if model:
-            cfg.roles[role] = RoleConfig(model=model)
+        role_yaml = yaml_roles.get(role) or {}
+        model = os.getenv(f"{env_pfx}_MODEL") or role_yaml.get("model")
+        effort = role_yaml.get("reasoning_effort")
+        if model or effort:
+            cfg.roles[role] = RoleConfig(model=model or default_model, reasoning_effort=effort)
 
     return cfg
 
@@ -200,15 +280,14 @@ def save_config(cfg: AppConfig) -> None:
             existing = yaml.safe_load(f) or {}
 
     existing["llm"] = {
+        **(existing.get("llm") or {}),
         "base_url": cfg.base_url,
         "api_key": cfg.api_key,
         "model": cfg.default_model,
     }
-    existing["roles"] = {
-        name: {"model": rc.model}
-        for name, rc in cfg.roles.items()
-    }
+    existing["roles"] = {name: rc.to_dict() for name, rc in cfg.roles.items()}
     existing["research"] = {
+        **(existing.get("research") or {}),
         "quality_threshold": cfg.quality_threshold,
         "context_compress_retries": cfg.context_compress_retries,
         "keep_tool_results": cfg.keep_tool_results,

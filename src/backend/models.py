@@ -19,10 +19,13 @@ class DepthProfile:
     max_subagents: int = 6
 
     # Subagent
+    subagent_concurrency: int = 6
+    report_min_words: int = 800
+    report_max_words: int = 1500
+    evidence_chars: int = 40000  # evidence budget for the subtask report writer
     search_budget_per_subagent: int = 10
     react_max_steps: int = 15
     evaluate_sources: bool = True
-    evaluate_batch_size: int = 20
     fulltext_top_k: int = 5
     max_search_rounds: int = 4
     empty_result_rollback: bool = True
@@ -32,6 +35,8 @@ class DepthProfile:
     quality_threshold: float = 0.65
     max_gaps: int = 3
     min_improvement_gate: float = 0.08
+    min_report_chars: int = 1500  # shorter subtask reports are always re-researched
+    min_report_citations: int = 3
 
     # Synthesis
     max_input_chars: int = 80000
@@ -55,6 +60,9 @@ DEPTH_1_PROFILE = DepthProfile(
     planner_search_rounds=0,
     use_splitter=False,
     max_subagents=3,
+    report_min_words=400,
+    report_max_words=800,
+    evidence_chars=20000,
     search_budget_per_subagent=6,
     react_max_steps=10,
     evaluate_sources=False,
@@ -80,6 +88,9 @@ DEPTH_3_PROFILE = DepthProfile(
     planner_search_rounds=6,
     planner_max_steps=12,
     max_subagents=8,
+    report_min_words=1500,
+    report_max_words=3000,
+    evidence_chars=70000,
     search_budget_per_subagent=15,
     react_max_steps=20,
     fulltext_top_k=8,
@@ -88,6 +99,7 @@ DEPTH_3_PROFILE = DepthProfile(
     quality_threshold=0.75,
     max_gaps=5,
     min_improvement_gate=0.05,
+    min_report_chars=2500,
     max_input_chars=120000,
     continuation_max_rounds=6,
     deepen_max_sections=8,
@@ -192,11 +204,12 @@ class ResearchState(TypedDict, total=False):
     memory: dict[str, Any]
     quality_threshold: float
     current_quality_score: float
-    synthesis_retry_count: int
-    synthesis_failure_summary: str
+    reflection_rounds: int
+    plan_methodology: str
+    supplemented_subtasks: list[str]
+    usage: dict[str, Any]
     context_compress_retries: int
     keep_tool_results: int
-    query_cache: dict[str, list[dict[str, Any]]]
     document_collections: list[str]
     output_language: str
     bench_format: bool

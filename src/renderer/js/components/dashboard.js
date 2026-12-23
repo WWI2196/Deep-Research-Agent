@@ -5,6 +5,11 @@ let statusPoller = null;
 let timelinePoller = null;
 let lastTimelineLength = 0;
 
+// The timeline is read from an offset, which must not carry over to another run
+function resetTimeline() {
+  lastTimelineLength = 0;
+}
+
 function stopPollers() {
   if (statusPoller) { clearInterval(statusPoller); statusPoller = null; }
   if (timelinePoller) { clearInterval(timelinePoller); timelinePoller = null; }
@@ -246,6 +251,7 @@ function handleResearchEvent(evt) {
       iterations: e.iterations,
       provider: e.provider,
       model: e.model,
+      usage: e.usage,
     });
     stopPollers();
   }

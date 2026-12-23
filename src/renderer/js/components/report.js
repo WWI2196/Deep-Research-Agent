@@ -12,6 +12,7 @@ function renderReportPage() {
       <div class="stat"><span class="stat-label">Reports</span><span class="stat-value">${stats.total_reports || 0}</span></div>
       <div class="stat"><span class="stat-label">Iterations</span><span class="stat-value">${stats.iterations || 0}</span></div>
       <div class="stat"><span class="stat-label">Duration</span><span class="stat-value">${formatDuration(store.get('elapsed'))}</span></div>
+      ${renderUsage(stats.usage)}
     `;
   }
 
@@ -44,6 +45,25 @@ function renderReportPage() {
 
   // Also update sources in report sidebar
   renderSourcesInReportSidebar();
+}
+
+function renderUsage(usage) {
+  if (!usage || !usage.calls) return '';
+  const row = (label, value) =>
+    `<div class="stat"><span class="stat-label">${label}</span><span class="stat-value">${value}</span></div>`;
+  const cost = usage.cost_usd === null ? '' : row('Cost', `$${usage.cost_usd.toFixed(3)}`);
+  return row('LLM calls', usage.calls)
+    + row('Tokens in', usage.prompt_tokens.toLocaleString())
+    + row('Tokens out', usage.completion_tokens.toLocaleString())
+    + cost;
+}
+
+function parseUsage(raw) {
+  try {
+    return typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } catch {
+    return null;
+  }
 }
 
 function renderSourcesInReportSidebar() {
@@ -82,6 +102,7 @@ async function viewHistoryReport(runId) {
       total_sources: report.total_sources || 0,
       total_reports: report.total_reports || 0,
       iterations: report.iterations || 0,
+      usage: parseUsage(report.usage),
     });
     // Calculate accurate duration from backend timestamps
     const startedAt = report.started_at ? report.started_at * 1000 : 0;

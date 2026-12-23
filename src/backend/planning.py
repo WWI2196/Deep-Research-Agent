@@ -9,55 +9,10 @@ from .llm import chat
 from .models import DepthProfile, get_depth_profile
 from .prompts import PLANNER, PLANNER_REACT_SYSTEM, SPLITTER
 from .react_agent import run_react_agent
-from .tools import Tool, document_hybrid_search_tool, searxng_search_tool
+from .search import RunCache
+from .tools import build_planner_tools, document_hybrid_search_tool
 
 logger = logging.getLogger(__name__)
-
-def _build_planner_tools(
-    query_cache: dict[str, dict[str, Any]],
-    document_collections: list[str] | None = None,
-) -> list[Tool]:
-    """Build a minimal tool set for the planner ReAct agent.
-
-    Only searxng_search and (optionally) document_hybrid_search are provided —
-    the planner needs to explore the topic landscape, not write reports.
-    """
-
-    async def _searxng_search_wrapped(**kwargs: Any) -> dict[str, Any]:
-        return await searxng_search_tool(query_cache=query_cache, **kwargs)
-
-    tools = [
-        Tool(
-            name="searxng_search",
-            description=(
-                "Search the web to discover the current state of the topic, "
-                "key concepts, and recent developments. Returns results with "
-                "title, URL, description, and score."
-            ),
-            params_schema={"query": "str", "limit": "int (optional, default 8)"},
-            fn=_searxng_search_wrapped,
-        ),
-    ]
-
-    if document_collections:
-        async def _doc_search_wrapped(**kwargs: Any) -> dict[str, Any]:
-            return await document_hybrid_search_tool(
-                collection_ids=document_collections, **kwargs,
-            )
-
-        tools.append(
-            Tool(
-                name="document_hybrid_search",
-                description=(
-                    "Search private document collections for relevant background material. "
-                    "Returns document chunks with full text. Highly trusted source."
-                ),
-                params_schema={"query": "str", "top_k": "int (optional, default 5)"},
-                fn=_doc_search_wrapped,
-            ),
-        )
-
-    return tools
 
 
 def _parse_plan_json(text: str, user_query: str = "") -> dict[str, Any] | None:
@@ -191,6 +146,8 @@ async def generate_research_plan(
     user_query: str,
     document_collections: list[str] | None = None,
     depth_profile: DepthProfile | None = None,
+    cache: RunCache | None = None,
+    output_language: str = "the language the user's query is written in",
 ) -> dict[str, Any]:
     """Generate a structured research plan.
 
@@ -205,14 +162,14 @@ async def generate_research_plan(
     # Depth 1: skip ReAct agent, use single-pass planner directly
     if not depth_profile.planner_use_react:
         logger.info("Depth 1: using single-pass planner (no search)")
-        return await _generate_plan_single_pass(user_query, document_collections)
+        return await _generate_plan_single_pass(user_query, document_collections, output_language)
 
     # Depth 2-3: use ReAct agent with search tools
-    query_cache: dict[str, dict[str, Any]] = {}
-    tools = _build_planner_tools(query_cache, document_collections)
+    tools = build_planner_tools(cache or RunCache(), document_collections, depth_profile)
 
     user_prompt = (
-        f"Research topic: {user_query}\n\n"
+        f"Research topic: {user_query}\n"
+        f"Write the plan's text values in: {output_language}\n\n"
         "Explore this topic using the available search tools. "
         "Identify key dimensions, recent developments, and important sub-topics. "
         "Then produce your final structured research plan as JSON."
@@ -228,6 +185,7 @@ async def generate_research_plan(
             temperature=0.3,
             role="planner",
             max_search_rounds=depth_profile.planner_search_rounds,
+            depth_profile=depth_profile,
         )
 
         final_answer = result.get("final_answer", "")
@@ -247,7 +205,7 @@ async def generate_research_plan(
         logger.warning("Planner ReAct failed: %s, falling back to single-pass", exc)
 
     # ── Fallback: single-pass planner ──
-    return await _generate_plan_single_pass(user_query, document_collections)
+    return await _generate_plan_single_pass(user_query, document_collections, output_language)
 
 
 def _dimensions_to_subtasks(
@@ -288,7 +246,7 @@ def _dimensions_to_subtasks(
             if other_names else "Focus only on this dimension."
         )
         subtasks.append({
-            "id": d.get("name", f"dim_{i}"),
+            "id": f"dim_{i}",
             "title": d.get("name", f"dimension_{i}"),
             "description": scope,
             "objective": scope,
@@ -305,9 +263,10 @@ def _dimensions_to_subtasks(
 async def _generate_plan_single_pass(
     user_query: str,
     document_collections: list[str] | None = None,
+    output_language: str = "the language the user's query is written in",
 ) -> dict[str, Any]:
     """Single-pass planner (original behavior). Used as fallback when ReAct fails."""
-    user_content = user_query
+    user_content = f"{user_query}\n\nWrite the plan's text values in: {output_language}"
 
     if document_collections:
         try:
@@ -324,7 +283,7 @@ async def _generate_plan_single_pass(
                     )
                 preview_text = "\n".join(preview_lines)
                 user_content = (
-                    f"{user_query}\n\n{preview_text}\n\n"
+                    f"{user_content}\n\n{preview_text}\n\n"
                     "If the preview shows relevant documents, tailor your keywords and source_types "
                     "to leverage these private sources. Mark dimensions that can be primarily "
                     "answered from document library as source_types: document."
@@ -339,16 +298,9 @@ async def _generate_plan_single_pass(
             {"role": "user", "content": user_content + "\n\nReturn valid JSON."},
         ],
     )
-    content = response.strip()
-    try:
-        return json.loads(content)
-    except json.JSONDecodeError:
-        extracted = extract_json(content)
-        if extracted:
-            try:
-                return json.loads(extracted)
-            except json.JSONDecodeError:
-                pass
+    plan = _parse_plan_json(response, user_query)
+    if plan:
+        return plan
 
     logger.warning("Planner JSON parse failed, using fallback single-dimension plan")
     return {
@@ -381,115 +333,50 @@ async def split_into_subtasks(
     For depth 2-3 (use_splitter=True): uses LLM to intelligently split.
 
     On JSON parse failure, feeds the error back to the LLM for one self-heal retry.
-    Falls back to a single-subtask plan on double failure.
+    Falls back to one subtask per plan dimension on double failure.
     """
     # Depth 1: skip LLM splitter, directly map dimensions to subtasks
     if not use_splitter:
         logger.info("Depth 1: directly mapping dimensions to subtasks (no splitter)")
         return _dimensions_to_subtasks(research_plan, max_subagents, depth_profile)
 
-    plan_text = json.dumps(research_plan, ensure_ascii=False)
-    prompt_text = SPLITTER.format(research_plan=plan_text)
-
-    async def _try_split() -> list[dict[str, Any]]:
-        response = await chat(
-            role="splitter",
-            messages=[
-                {"role": "system", "content": "You are a research task planner."},
-                {"role": "user", "content": prompt_text + "\n\nReturn ONLY valid JSON."},
-            ],
-        )
-        content = response.strip()
+    messages = [
+        {"role": "system", "content": SPLITTER.format(max_subtasks=max_subagents)},
+        {"role": "user", "content": (
+            f"Research plan:\n{json.dumps(research_plan, ensure_ascii=False)}"
+        )},
+    ]
+    for attempt in range(2):
+        response = await chat(role="splitter", messages=messages)
         try:
-            payload = json.loads(content)
-        except json.JSONDecodeError:
-            extracted = extract_json(content)
-            if not extracted:
-                raise ValueError("Empty or invalid JSON from task splitter.")
-            payload = json.loads(extracted)
-        return payload["subtasks"]
+            subtasks = json.loads(extract_json(response), strict=False)["subtasks"]
+            subtasks = [st for st in subtasks if isinstance(st, dict) and st.get("title")]
+            if not subtasks:
+                raise ValueError("no subtasks with a title")
+            if len(subtasks) > max_subagents:
+                logger.info("Splitter returned %d subtasks, keeping %d",
+                            len(subtasks), max_subagents)
+            return assign_unique_ids(subtasks[:max_subagents], set())
+        except (ValueError, KeyError, TypeError) as e:
+            logger.warning("Split attempt %d failed: %s", attempt + 1, e)
+            messages += [
+                {"role": "assistant", "content": response[:4000]},
+                {"role": "user", "content": (
+                    f"That response could not be used: {e!r}. Return only the JSON object."
+                )},
+            ]
 
-    def _ensure_ids(subtasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        for i, st in enumerate(subtasks):
-            if not st.get("id"):
-                st["id"] = f"subtask_{i}"
-        return subtasks
+    return _dimensions_to_subtasks(research_plan, max_subagents, depth_profile)
 
-    try:
-        subtasks = await _try_split()
-        return _ensure_ids(subtasks)
-    except Exception as e:
-        logger.warning("Split first attempt failed: %s. Retrying with error feedback...", e)
-        retry_prompt = (
-            prompt_text +
-            f"\n\nYOUR PREVIOUS RESPONSE WAS INVALID. Error: {e}\n"
-            "Make sure to return ONLY valid JSON. Do not wrap in markdown code blocks."
-        )
-        try:
-            response = await chat(
-                role="splitter",
-                messages=[
-                    {"role": "system", "content": "You are a research task planner. Return ONLY valid JSON."},
-                    {"role": "user", "content": retry_prompt},
-                ],
-            )
-            content = response.strip()
-            try:
-                payload = json.loads(content)
-            except json.JSONDecodeError:
-                extracted = extract_json(content)
-                if not extracted:
-                    raise ValueError("Empty or invalid JSON from task splitter (retry).")
-                payload = json.loads(extracted)
-            return _ensure_ids(payload["subtasks"])
-        except Exception as e2:
-            logger.warning("Split retry also failed: %s. Using fallback.", e2)
-            dims = research_plan.get("dimensions", [])
-            if dims:
-                # Fallback: derive boundaries from other dimensions' scopes
-                all_scopes = [d.get("scope", "") for d in dims]
-                subtasks = []
-                for i, d in enumerate(dims):
-                    scope = d.get("scope", "")
-                    # Estimate searches based on scope length as a proxy for breadth
-                    scope_len = len(scope)
-                    if scope_len > 200:
-                        est = 10
-                    elif scope_len > 100:
-                        est = 8
-                    else:
-                        est = 6
-                    # Build boundaries: other dimensions' names/scopes
-                    other_names = [
-                        other.get("name", f"dim_{j}")
-                        for j, other in enumerate(dims) if j != i
-                    ]
-                    boundaries = (
-                        f"Does not cover: {', '.join(other_names)}."
-                        if other_names else "Focus only on this dimension."
-                    )
-                    subtasks.append({
-                        "id": f"dim_{i}",
-                        "title": d.get("name", f"dimension_{i}"),
-                        "description": scope,
-                        "objective": scope,
-                        "output_format": "markdown",
-                        "dimension": d.get("name", ""),
-                        "keywords": d.get("keywords", []),
-                        "source_types": d.get("source_types", "academic, official, news"),
-                        "boundaries": boundaries,
-                        "estimated_searches": est,
-                    })
-                return subtasks
-            return [{
-                "id": "main",
-                "title": "Main Research",
-                "description": str(research_plan)[:500],
-                "objective": str(research_plan)[:300],
-                "output_format": "markdown",
-                "dimension": "main",
-                "keywords": [],
-                "source_types": "academic, official, news",
-                "boundaries": "Covers all aspects of the research topic.",
-                "estimated_searches": 10,
-            }]
+
+def assign_unique_ids(subtasks: list[dict[str, Any]], taken: set[str]) -> list[dict[str, Any]]:
+    """Give every subtask an id not in ``taken``. LLMs omit ids and reuse old ones."""
+    taken = set(taken)
+    for i, subtask in enumerate(subtasks):
+        base = str(subtask.get("id") or f"subtask_{i}")
+        unique, n = base, 2
+        while unique in taken:
+            unique, n = f"{base}_{n}", n + 1
+        subtask["id"] = unique
+        taken.add(unique)
+    return subtasks

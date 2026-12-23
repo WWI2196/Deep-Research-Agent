@@ -106,6 +106,9 @@ async def trace_llm_call(
     latency_ms: int = 0,
     retry_attempt: int = 0,
     error: str | None = None,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    cached_tokens: int = 0,
 ) -> None:
     """Write an LLM call record for the current run_id.
 
@@ -142,4 +145,7 @@ async def trace_llm_call(
         latency_ms=latency_ms,
         retry_attempt=retry_attempt,
         error=error,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cached_tokens=cached_tokens,
     )
