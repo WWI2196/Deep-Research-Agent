@@ -20,13 +20,19 @@ llm:
   # prices:
   #   gemini-3.8-flash: { input: 0.75, output: 3.75 }
 
+# ── More providers ────────────────────────────────────────────────
+# Any name works for an OpenAI-compatible server. Local ones need no key.
+# providers:
+#   openai: { api_key: ${OPENAI_API_KEY} }
+#   ollama: { base_url: http://127.0.0.1:11434/v1 }
+
 # ── Models per role ───────────────────────────────────────────────
 # Roles: planner, splitter, subagent, evaluator, coordinator, reflection.
-# All of them use the provider above.
+# Each uses the provider above unless it names its own.
 # roles:
 #   evaluator: { model: gemini-3.1-flash-lite }
 #   splitter: { model: gemini-3.1-flash-lite }
-#   coordinator: { reasoning_effort: high }
+#   coordinator: { provider: openai, model: gpt-6.2-sol, reasoning_effort: high }
 
 # ── Research ──────────────────────────────────────────────────────
 research:

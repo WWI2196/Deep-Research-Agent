@@ -25,6 +25,47 @@ def test_older_providers_layout_still_works(write_config):
     assert (cfg.api_key, cfg.base_url) == ("d-key", "https://api.deepseek.com")
 
 
+def test_each_provider_gets_its_own_key(monkeypatch, write_config):
+    monkeypatch.setenv("OPENAI_API_KEY", "o-key")
+    cfg = write_config({
+        "llm": {"provider": "gemini", "api_key": "g-key"},
+        "providers": {"local": {"base_url": "http://127.0.0.1:11434/v1"}},
+    })
+    assert cfg.connect("gemini").api_key == "g-key"
+    assert cfg.connect("openai").api_key == "o-key"
+    assert cfg.connect("local").api_key == ""
+
+
+def test_switching_provider_keeps_both_keys(write_config):
+    from fastapi.testclient import TestClient
+
+    from src.backend.server import app
+
+    write_config({"llm": {"provider": "openai", "api_key": "openai-key-123", "model": "a"}})
+    with TestClient(app) as client:
+        client.post("/api/config", json={
+            "provider": "gemini", "api_key": "gemini-key-123", "default_model": "b",
+            "roles": {"evaluator": {"provider": "openai", "model": "small"}},
+        }).raise_for_status()
+        shown = client.get("/api/config")
+    cfg = config.reload_config()
+    assert (cfg.provider, cfg.api_key, cfg.default_model) == ("gemini", "gemini-key-123", "b")
+    assert "generativelanguage" in cfg.base_url
+    assert cfg.connect("openai").api_key == "openai-key-123"
+    assert cfg.get_role("evaluator").model == "small"
+    assert "key-123" not in shown.text.replace("****-123", "")
+    assert config.CONFIG_PATH.stat().st_mode & 0o077 == 0
+
+
+def test_custom_provider_needs_an_address(write_config):
+    from fastapi.testclient import TestClient
+
+    from src.backend.server import app
+
+    with TestClient(app) as client:
+        assert client.post("/api/config", json={"provider": "custom"}).status_code == 400
+
+
 def test_save_keeps_settings_the_app_does_not_manage(write_config):
     cfg = write_config({
         "llm": {"api_key": "k", "requests_per_minute": 10},

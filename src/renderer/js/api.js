@@ -21,20 +21,22 @@ async function apiPost(path, body) {
   return res.json();
 }
 
-async function startResearchApi(query, depth, model, documentCollections, outputLanguage) {
+async function startResearchApi(query, depth, provider, model, documentCollections, outputLanguage) {
   return apiPost('/api/research', {
     query,
     depth: depth || 2,
+    provider: provider || undefined,
     model: model || undefined,
     document_collections: documentCollections || undefined,
     output_language: outputLanguage || undefined,
   });
 }
 
-function startResearchStream(query, depth, model, documentCollections, outputLanguage, onEvent, onError, onDone) {
+function startResearchStream(query, depth, provider, model, documentCollections, outputLanguage, onEvent, onError, onDone) {
   const body = JSON.stringify({
     query,
     depth: depth || 2,
+    provider: provider || undefined,
     model: model || undefined,
     document_collections: documentCollections || undefined,
     output_language: outputLanguage || undefined,
@@ -131,8 +133,8 @@ async function fetchHealth() {
   return apiGet('/api/health');
 }
 
-async function fetchModels() {
-  return apiGet('/api/models');
+async function fetchModels(provider) {
+  return apiGet(`/api/models?provider=${encodeURIComponent(provider)}`);
 }
 
 async function fetchReport(runId) {

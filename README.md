@@ -38,12 +38,26 @@ llm:
   model: gemini-3.8-flash
   requests_per_minute: 10      # for free tiers with a low limit
 
-roles:                         # optional: a cheaper model for simple steps
+providers:                     # optional: more providers to choose from
+  openai: { api_key: ${OPENAI_API_KEY} }
+  ollama: { base_url: http://127.0.0.1:11434/v1 }
+
+roles:                         # optional: another model for some steps
   evaluator: { model: gemini-3.1-flash-lite }
-  splitter: { model: gemini-3.1-flash-lite }
+  coordinator: { provider: openai, model: gpt-6.2-sol }
 ```
 
 Settings are read in this order: environment variable, `config.yaml`, built-in default.
+
+### Choosing models
+
+You can use any model your provider offers. The Settings page lists the models your key can use, asked live from the provider, and also accepts any name you type. It can set:
+
+- the default provider and model
+- a different provider and model for each step, for example a cheap one to score sources
+- a server of your own, such as Ollama, LM Studio or vLLM, by its address
+
+The start page can switch provider and model for a single run. Steps with their own model keep it.
 
 ### 3. Start SearXNG
 

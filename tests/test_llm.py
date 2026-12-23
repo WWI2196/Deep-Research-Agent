@@ -40,7 +40,7 @@ def scripted(monkeypatch):
     def _make(*script):
         client = ScriptedClient(script)
         client.sleeps = sleeps
-        monkeypatch.setattr(llm, "_get_client", lambda: client)
+        monkeypatch.setattr(llm, "_get_client", lambda _connection: client)
         monkeypatch.setattr(llm.asyncio, "sleep", _sleep)
         return client
 
@@ -52,12 +52,12 @@ MESSAGES = [{"role": "user", "content": "hi"}]
 
 async def test_output_cap_is_learned_from_the_error(scripted):
     client = scripted(
-        api_error(400, "max_tokens is too large: 16000. This model supports at most 4096"),
+        api_error(400, "max_tokens is too large: 30000. This model supports at most 4096"),
         "ok", "again",
     )
     assert await llm.chat("planner", MESSAGES, max_tokens=30000) == "ok"
     await llm.chat("planner", MESSAGES, max_tokens=30000)
-    assert [c["max_tokens"] for c in client.calls] == [16000, 4096, 4096]
+    assert [c["max_tokens"] for c in client.calls] == [30000, 4096, 4096]
 
 
 async def test_rejected_parameters_are_dropped(scripted):
@@ -89,6 +89,27 @@ async def test_callers_messages_are_not_changed(scripted):
     messages = [{"role": "system", "content": "sys"}]
     await llm.chat("planner", messages)
     assert messages == [{"role": "system", "content": "sys"}]
+
+
+def test_model_choice_order(write_config):
+    write_config({
+        "llm": {"provider": "gemini", "model": "main"},
+        "providers": {"local": {"base_url": "http://127.0.0.1:11434/v1"}},
+        "roles": {
+            "evaluator": {"model": "cheap"},
+            "splitter": {"provider": "openai"},
+            "reflection": {"provider": "local", "model": "llama"},
+        },
+    })
+    assert llm.resolve_model("planner") == ("gemini", "main")
+    assert llm.resolve_model("evaluator") == ("gemini", "cheap")
+    assert llm.resolve_model("splitter")[0] == "openai"
+    token = llm.run_model.set(("deepseek", "picked"))
+    try:
+        assert llm.resolve_model("planner") == ("deepseek", "picked")
+        assert llm.resolve_model("reflection") == ("local", "llama")
+    finally:
+        llm.run_model.reset(token)
 
 
 def test_no_temperature_for_gemini_3():

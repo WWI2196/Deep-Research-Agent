@@ -17,7 +17,6 @@ CONFIG_DIR = Path.home() / ".deep-research"
 CONFIG_PATH = CONFIG_DIR / "config.yaml"
 
 
-
 @dataclass(frozen=True)
 class ProviderPreset:
     """Connection defaults for a provider's OpenAI-compatible endpoint."""
@@ -34,30 +33,45 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         "https://generativelanguage.googleapis.com/v1beta/openai/",
         ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "gemini-3.8-flash", 60000,
     ),
-    "openai": ProviderPreset("https://api.openai.com/v1", ("OPENAI_API_KEY",), "gpt-4o"),
+    "openai": ProviderPreset("https://api.openai.com/v1", ("OPENAI_API_KEY",), "gpt-6.2-sol", 60000),
     "openrouter": ProviderPreset(
-        "https://openrouter.ai/api/v1", ("OPENROUTER_API_KEY",), "anthropic/claude-sonnet-4",
+        "https://openrouter.ai/api/v1", ("OPENROUTER_API_KEY",), "anthropic/claude-sonnet-5.6",
+        60000,
     ),
     "anthropic": ProviderPreset(
         "https://api.anthropic.com/v1/", ("ANTHROPIC_API_KEY",), "claude-sonnet-5-6", 32000,
     ),
     "deepseek": ProviderPreset(
-        "https://api.deepseek.com", ("DEEPSEEK_API_KEY",), "deepseek-chat", 8000,
+        "https://api.deepseek.com", ("DEEPSEEK_API_KEY",), "deepseek-flash", 60000,
     ),
 }
 
 ROLES = ["planner", "splitter", "scaler", "subagent", "evaluator", "coordinator", "reflection", "citation"]
 
 
+@dataclass(frozen=True)
+class Connection:
+    """Where to send requests for one provider."""
+
+    base_url: str
+    api_key: str
+    max_output_tokens: int
+
+
 @dataclass
 class RoleConfig:
-    model: str
+    model: str = ""  # empty = the default model
+    provider: str = ""  # empty = the default provider
     temperature: float = 0.2
     # Optional thinking budget (e.g. "low"); omitted from the request when unset.
     reasoning_effort: str | None = None
 
     def to_dict(self) -> dict[str, str]:
-        out = {"model": self.model}
+        out = {}
+        if self.provider:
+            out["provider"] = self.provider
+        if self.model:
+            out["model"] = self.model
         if self.reasoning_effort:
             out["reasoning_effort"] = self.reasoning_effort
         return out
@@ -67,7 +81,10 @@ class RoleConfig:
 class AppConfig:
     base_url: str = "https://api.openai.com/v1"
     api_key: str = ""
-    default_model: str = "gpt-4o"
+    default_model: str = ""
+    provider: str = ""  # a preset, a name under `providers:`, or "custom"
+    # Settings per provider: {"openai": {"api_key": ..., "base_url": ...}}
+    providers: dict[str, dict[str, str]] = field(default_factory=dict)
     quality_threshold: float | None = None  # None = use the research depth's value
     max_sources_per_domain: int = 5
     context_compress_retries: int = 1
@@ -79,7 +96,7 @@ class AppConfig:
     log_level: str = "info"
     output_language: str = "auto"
     # LLM request limits
-    max_output_tokens: int = 16000
+    max_output_tokens: int = 0  # 0 = the provider's limit
     max_concurrent_llm: int = 8
     requests_per_minute: int = 0  # 0 = no pacing
     # USD per million tokens, e.g. {"my-model": {"input": 1.0, "output": 4.0}}
@@ -91,9 +108,31 @@ class AppConfig:
     agentic_rag_enabled: bool = True
 
     def get_role(self, name: str) -> RoleConfig:
-        if name in self.roles:
-            return self.roles[name]
-        return RoleConfig(model=self.default_model)
+        return self.roles.get(name) or RoleConfig()
+
+    def provider_names(self) -> list[str]:
+        """Presets first, then the user's own entries."""
+        return list(dict.fromkeys([*PROVIDER_PRESETS, *self.providers, self.provider]))
+
+    def connect(self, provider: str = "") -> Connection:
+        """Resolve a provider name to its endpoint and key."""
+        if not provider or provider == self.provider:
+            preset = PROVIDER_PRESETS.get(self.provider)
+            limit = self.max_output_tokens or (preset.max_output_tokens if preset else 16000)
+            return Connection(self.base_url, self.api_key, limit)
+        preset = PROVIDER_PRESETS.get(provider)
+        own = self.providers.get(provider) or {}
+        if preset is None and not own.get("base_url"):
+            raise ValueError(
+                f"Unknown LLM provider '{provider}'. Use one of {', '.join(PROVIDER_PRESETS)}, "
+                f"or give it a base_url under providers.{provider} in config.yaml."
+            )
+        base_url = own.get("base_url") or preset.base_url
+        return Connection(
+            base_url,
+            own.get("api_key") or _environment_key(preset, base_url),
+            self.max_output_tokens or (preset.max_output_tokens if preset else 16000),
+        )
 
     def to_dict(self) -> dict:
         return {
@@ -112,6 +151,13 @@ class AppConfig:
             "agentic_rag_enabled": self.agentic_rag_enabled,
             "roles": {name: rc.to_dict() for name, rc in self.roles.items()},
         }
+
+
+def _environment_key(preset: ProviderPreset | None, base_url: str) -> str:
+    """The provider's key from the environment, only for that provider's own endpoint."""
+    if preset is None or base_url != preset.base_url:
+        return ""
+    return next(filter(None, map(os.getenv, preset.key_env)), "")
 
 
 def _resolve_env_vars(value: str) -> str:
@@ -142,28 +188,21 @@ def _load_yaml_config() -> dict:
 
 
 def _llm_section(yaml_cfg: dict) -> dict:
-    """Return the ``llm:`` settings, accepting the older providers/default layout."""
-    llm_cfg = yaml_cfg.get("llm") or {}
-    if llm_cfg:
-        return llm_cfg
-    default = yaml_cfg.get("default") or {}
-    provider = default.get("provider", "")
-    provider_cfg = (yaml_cfg.get("providers") or {}).get(provider) or {}
-    return {
-        "provider": provider,
-        "model": default.get("model", ""),
-        "api_key": provider_cfg.get("api_key", ""),
-        "base_url": provider_cfg.get("base_url", ""),
-    }
+    """Return the ``llm:`` settings, accepting ``default:`` as an older name for it."""
+    return yaml_cfg.get("llm") or yaml_cfg.get("default") or {}
 
 
 def load_config() -> AppConfig:
     yaml_cfg = _load_yaml_config()
     llm_cfg = _llm_section(yaml_cfg)
+    providers = {
+        name.lower(): entry or {} for name, entry in (yaml_cfg.get("providers") or {}).items()
+    }
 
-    explicit_key = os.getenv("LLM_API_KEY") or llm_cfg.get("api_key") or ""
-    explicit_url = os.getenv("LLM_BASE_URL") or llm_cfg.get("base_url") or ""
     provider = (os.getenv("LLM_PROVIDER") or llm_cfg.get("provider") or "").lower()
+    own = providers.get(provider) or {}
+    explicit_key = os.getenv("LLM_API_KEY") or llm_cfg.get("api_key") or own.get("api_key") or ""
+    explicit_url = os.getenv("LLM_BASE_URL") or llm_cfg.get("base_url") or own.get("base_url") or ""
     if not provider and not explicit_key and not explicit_url:
         provider = next(
             (name for name, p in PROVIDER_PRESETS.items() if any(map(os.getenv, p.key_env))), "",
@@ -173,13 +212,18 @@ def load_config() -> AppConfig:
             f"Unknown LLM provider '{provider}'. Use one of {', '.join(PROVIDER_PRESETS)}, "
             "or set llm.base_url for another OpenAI-compatible endpoint."
         )
-    preset = PROVIDER_PRESETS.get(provider, PROVIDER_PRESETS["openai"])
+    if not provider and explicit_url:
+        provider = next(
+            (name for name, p in PROVIDER_PRESETS.items() if p.base_url == explicit_url), "custom",
+        )
+    provider = provider or "openai"
+    preset = PROVIDER_PRESETS.get(provider)
 
     base_url = explicit_url or preset.base_url
-    # A provider's key is only ever sent to that provider's own endpoint.
-    env_key = next(filter(None, map(os.getenv, preset.key_env)), "")
-    api_key = explicit_key or (env_key if base_url == preset.base_url else "")
-    default_model = os.getenv("LLM_MODEL") or llm_cfg.get("model") or preset.model
+    api_key = explicit_key or _environment_key(preset, base_url)
+    default_model = (
+        os.getenv("LLM_MODEL") or llm_cfg.get("model") or (preset.model if preset else "")
+    )
 
     research_yaml = yaml_cfg.get("research", {}) or {}
 
@@ -218,6 +262,8 @@ def load_config() -> AppConfig:
         base_url=base_url,
         api_key=api_key,
         default_model=default_model,
+        provider=provider,
+        providers=providers,
         quality_threshold=_research_float("QUALITY_THRESHOLD", "quality_threshold", None),
         max_sources_per_domain=_research_int("MAX_SOURCES_PER_DOMAIN", "max_sources_per_domain", 5),
         context_compress_retries=_research_int("CONTEXT_COMPRESS_RETRIES", "context_compress_retries", 1),
@@ -237,9 +283,7 @@ def load_config() -> AppConfig:
             or "auto"
         ).lower(),
         max_output_tokens=int(
-            os.getenv("MAX_OUTPUT_TOKENS")
-            or llm_cfg.get("max_output_tokens")
-            or preset.max_output_tokens
+            os.getenv("MAX_OUTPUT_TOKENS") or llm_cfg.get("max_output_tokens") or 0
         ),
         max_concurrent_llm=max(1, int(
             os.getenv("MAX_CONCURRENT_LLM") or llm_cfg.get("max_concurrent") or 8
@@ -264,10 +308,13 @@ def load_config() -> AppConfig:
     for role in ROLES:
         env_pfx = role.upper()
         role_yaml = yaml_roles.get(role) or {}
-        model = os.getenv(f"{env_pfx}_MODEL") or role_yaml.get("model")
-        effort = role_yaml.get("reasoning_effort")
-        if model or effort:
-            cfg.roles[role] = RoleConfig(model=model or default_model, reasoning_effort=effort)
+        entry = RoleConfig(
+            model=os.getenv(f"{env_pfx}_MODEL") or role_yaml.get("model") or "",
+            provider=(role_yaml.get("provider") or "").lower(),
+            reasoning_effort=role_yaml.get("reasoning_effort"),
+        )
+        if entry.to_dict():
+            cfg.roles[role] = entry
 
     return cfg
 
@@ -285,12 +332,26 @@ def save_config(cfg: AppConfig) -> None:
     changed = {
         yaml_key: getattr(cfg, attr)
         for yaml_key, attr in (
-            ("base_url", "base_url"), ("api_key", "api_key"), ("model", "default_model"),
+            ("provider", "provider"), ("base_url", "base_url"), ("api_key", "api_key"),
+            ("model", "default_model"),
         )
         if getattr(cfg, attr) != getattr(current, attr)
     }
     if changed:
         existing["llm"] = {**(_llm_section(existing)), **changed}
+        if "provider" in changed:
+            # llm.base_url and llm.api_key belong to the old provider, so file them under it.
+            # The new provider brings its own.
+            kept = {k: existing["llm"].pop(k) for k in ("base_url", "api_key")
+                    if existing["llm"].get(k)}
+            if kept:
+                stored = existing.setdefault("providers", {})
+                stored[current.provider] = {**kept, **(stored.get(current.provider) or {})}
+    for name, entry in cfg.providers.items():
+        updates = {k: v for k, v in entry.items() if v != current.providers.get(name, {}).get(k)}
+        if updates:
+            stored = existing.setdefault("providers", {})
+            stored[name] = {**(stored.get(name) or {}), **updates}
     existing["roles"] = {name: rc.to_dict() for name, rc in cfg.roles.items()}
     existing["research"] = {
         **(existing.get("research") or {}),
@@ -308,6 +369,7 @@ def save_config(cfg: AppConfig) -> None:
 
     with open(CONFIG_PATH, "w") as f:
         yaml.safe_dump(existing, f, default_flow_style=False, allow_unicode=True)
+    CONFIG_PATH.chmod(0o600)  # it can hold API keys
 
 
 _config: AppConfig | None = None

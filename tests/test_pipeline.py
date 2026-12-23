@@ -137,6 +137,18 @@ def test_server_streams_and_saves_a_run(services):
     assert json.loads(saved["usage"])["calls"] == len(services.requests)
 
 
+def test_models_are_listed_live_and_can_be_picked_per_run(services):
+    from src.backend.server import app
+
+    with TestClient(app) as client:
+        assert client.get("/api/models").json() == {"models": ["fake", "other"], "error": ""}
+        assert client.get("/api/models?provider=nope").json()["error"]
+        client.post("/api/research/stream", json={
+            "query": "Which?", "depth": 1, "provider": "custom", "model": "other",
+        })
+    assert {r["model"] for r in services.requests} == {"other"}
+
+
 def test_run_is_saved_without_a_client_reading_the_stream(services):
     from src.backend.server import app
 

@@ -10,6 +10,7 @@ from typing import Any
 
 from langgraph.graph import END, StateGraph
 
+from . import llm
 from . import search as search_mod
 from .config import get_config
 from .evidence import EvidenceStore, select_passages
@@ -94,6 +95,9 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
     cfg = get_config()
     usage = UsageMeter()
     current_usage.set(usage)
+    if state.get("model"):
+        llm.run_model.set((state.get("provider") or cfg.provider, state["model"]))
+    provider, model = llm.resolve_model("coordinator")
     run_cache = search_mod.RunCache()  # searches and pages shared by the whole run
     evidence: dict[str, EvidenceStore] = {}  # by subtask, so a second pass builds on the first
     completed_weight = 0
@@ -147,13 +151,13 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
 
         await trace("init", "node_enter", "Entering init node", {"run_id": s["run_id"], "query": s["user_query"], "depth": depth})
         await _emit({"type": "phase-update", "phase": "init",
-               "message": f"Initialised (model: {cfg.default_model}, depth: {depth})"})
+               "message": f"Initialised (model: {model}, depth: {depth})"})
         await _emit({"type": "progress", "phase": "init", "percent": 0})
         completed_weight += PHASE_WEIGHTS["init"]
-        await trace("init", "node_exit", "Init complete", {"model": cfg.default_model, "depth": depth})
+        await trace("init", "node_exit", "Init complete", {"model": model, "depth": depth})
 
         await asyncio.gather(
-            persist_run(s["run_id"], s["user_query"], cfg.base_url, cfg.default_model),
+            persist_run(s["run_id"], s["user_query"], provider, model),
             persist_checkpoint(s["run_id"], "init", s),
         )
 
