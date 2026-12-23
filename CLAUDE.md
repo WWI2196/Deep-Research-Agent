@@ -7,11 +7,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 # Python (uv)
 uv sync                                    # install all deps + venv
-uv sync --group dev                        # include dev deps (ruff, mypy)
+uv sync --group dev                        # include dev deps (ruff, mypy, pytest)
 uv run uvicorn src.backend.server:app --host 127.0.0.1 --port 8787  # start server
 
 # Lint & type check
-uv run ruff check src/                     # lint
+uv run pytest                              # offline tests: fake model, search and web (tests/fake_services.py)
+uv run ruff check src/ tests/              # lint (only E501 line-length findings are expected)
 uv run mypy src/ --strict                  # type check (not yet passing)
 
 # SearXNG (required for search)
@@ -26,20 +27,23 @@ curl "http://127.0.0.1:8080/search?q=test&format=json"  # verify
 **Directory layout**:
 - `src/backend/` — Python research engine (FastAPI + LangGraph + SQLite + Chroma), also serves static frontend files
   - `server.py` — FastAPI app, REST endpoints + SSE streaming. 23 endpoints total (9 research + 12 document + 2 tracing).
-  - `config.py` — Configuration loading (env var > config.yaml > built-in default). `save_config()` preserves unmanaged sections (providers, search). New: `context_compress_retries`, `keep_tool_results`.
-  - `models.py` — `ResearchState` TypedDict + Pydantic models. New: `document_collections` field.
-  - `graph.py` — LangGraph `StateGraph` with **7 async nodes**, `build_and_run_graph()`. State maintains `_subtask_report_map: dict[str, str]` for precise deduplication when reflection re-runs subtasks.
-  - `llm.py` — Unified async `chat()` routing with per-role provider selection + TTL caching
-  - `agents.py` — Backward-compatible re-export shim (prefer importing from specific modules)
-  - `helpers.py` — Pure text/JSON utilities (extract_json, clean_think_tags, needs_continuation, enforce_source_diversity, query_similarity, generate_broader_queries, etc.). New: `normalize_search_item` preserves original `source` field.
-  - `planning.py` — Planning-phase agents: `generate_research_plan` (structured JSON), `split_into_subtasks` (self-heal retry)
-  - `subagent.py` — Subagent orchestration: fuzzy-dedup `generate_search_queries`, `batch_evaluate_sources` (merged score+select), `run_subagent` (query cache, empty-result rollback, evidence compression, [src:] marker validation), `run_subagents_parallel`. New: `_search_document_collections()` parallel document hybrid retrieval.
-  - `synthesis.py` — Synthesis: `synthesize_report` (single-pass + truncation continuation + failure summary retry), `add_citations` (rule-based [src: url] → [^n] + URL liveness verification + auto strip duplicate References), `_generate_failure_summary`, `_deepen_thin_sections` (expands thin sections with high-importance evidence). Section replacement ensures trailing `\n\n` to prevent heading粘连.
-  - `search.py` — SearXNG search (async via aiohttp connection pool) + three-tier content extraction: trafilatura fast path (~0.2s) → Crawl4AI browser pool (shared singleton, ~4s) → Chrome fallback (~6s). PDF extraction via shared aiohttp pool.
-  - `prompts.py` — System prompt templates for 6 roles + evaluation. Subagent/Synthesis prompts removed automatic Sources/References generation, use inline citations only.
+  - `config.py` — Configuration loading (env var > config.yaml > built-in default). `PROVIDER_PRESETS` gives each provider's endpoint, key variable and default model; a provider key found in the environment selects that provider. A provider's key is only sent to that provider's own endpoint. `save_config()` preserves unmanaged settings and never copies environment keys into the file.
+  - `models.py` — `ResearchState` TypedDict, Pydantic models and `DepthProfile` (limits per depth). LangGraph silently drops state keys that are missing from the TypedDict, so declare every new key.
+  - `graph.py` — LangGraph `StateGraph` with **7 async nodes**, `build_and_run_graph()`. Checks SearXNG before the first model call. State maintains `_subtask_report_map: dict[str, str]` for precise deduplication when reflection re-runs subtasks.
+  - `llm.py` — Unified async `chat()`: concurrency limit, optional request pacing, retries that honour Retry-After, and learning from 400s (drops parameters a model rejects, lowers the output cap)
+  - `usage.py` — `UsageMeter`, carried by a contextvar: calls, tokens and cost per run
+  - `evidence.py` — `EvidenceStore`: sources and page text held outside the model's context, with BM25 passage selection for the report writer
+  - `react_agent.py` — JSON think/act/observe loop. A terminal tool ends the run. Old observations are cleared in batches.
+  - `tools.py` — Tools bound to one subtask's evidence store. Observations are short; full text stays in the store.
+  - `helpers.py` — Pure text/JSON/URL utilities (extract_json, canonical_url, tokenize_terms, resolve_output_language, needs_continuation, enforce_source_diversity, filter_search_results, etc.)
+  - `planning.py` — Planning-phase agents: `generate_research_plan` (structured JSON), `split_into_subtasks` (self-heal retry), `assign_unique_ids`
+  - `subagent.py` — `run_subagent` (one ReAct run with its evidence store) and `run_subagents_parallel` (limited concurrency)
+  - `synthesis.py` — `synthesize_report` (single pass + truncation continuation + compliance check on the full report), `_deepen_thin_sections` (skips summary-type sections), `add_citations` (rule-based [src: url] → [^n], removes URLs the research never returned, marks sources that were never opened)
+  - `search.py` — SearXNG search (raises `SearchUnavailableError` on an outage) + content extraction: direct download parsed by trafilatura or pdfplumber → Crawl4AI browser pool → Chrome fallback. Non-public addresses are refused, on redirects too (`ALLOW_PRIVATE_URLS=1` lifts this for tests). `RunCache` shares searches and pages between the subagents of a run.
+  - `prompts.py` — System prompts. They are static, so providers can cache them; per-run details go in the user message.
   - `persistence.py` — SQLite persistence (runs, checkpoints, sources, subagent_reports, **collections, documents**). Thread-local connection pool with WAL mode + 8MB cache. `close_connections()` for shutdown cleanup. `update_run_status` only sets `completed_at` for terminal states (completed/cancelled/failed).
   - `export.py` — Markdown export
-  - `document_store.py` — **v4** Chroma + bm25s + RRF hybrid retrieval core. `DocumentStore` class with singleton pattern (`get_document_store()`). Parallel collection queries via `asyncio.gather`. Vector + BM25 searches run concurrently within each collection. Supports async parsing, re-indexing, category filtering.
+  - `document_store.py` — Chroma + bm25s + RRF hybrid retrieval core. `DocumentStore` class with singleton pattern (`get_document_store()`). Each chunk is indexed behind its document name and heading path, plus an LLM description when `library.contextual_chunks` is on. Keyword hits with a zero score are not ranked.
   - `document_parser.py` — **v3** PDF/DOCX/TXT/MD/HTML unified parsing entry
   - `tracing.py` — **v3** Structured tracing for research runs. `trace()` / `trace_llm_call()` use `contextvars` to propagate `run_id` implicitly through async call stacks. Log levels: debug/info/warning/error, controlled by `AppConfig.log_level`. `trace_llm_call` stores `error` as `None` when absent (not empty string) to avoid false positives in `error IS NOT NULL` queries.
   - `providers/` — `OpenAICompatibleProvider` and `AnthropicProvider` (+ base class with exponential backoff)
@@ -49,18 +53,18 @@ curl "http://127.0.0.1:8080/search?q=test&format=json"  # verify
   - **New**: `log-viewer.js` — Debug log viewer with phase/type filters, search, expandable details, and LLM-call latency display. Attachable to report page and history rows.
   - Infrastructure: `app.js` (router + page lifecycle), `api.js` (HTTP+SSE), `store.js` (`createStore()` event-driven state)
 
-**Pipeline**: LangGraph `StateGraph` with **7 async nodes** in [src/backend/graph.py](src/backend/graph.py). Flow: `init → plan → split → subagents → reflection → (loop or proceed) → synthesize → cite → END`. Scale node removed; budget per subtask via `estimated_searches` field. Reflection re-runs use `_subtask_report_map` for precise subtask_id-based deduplication. New: synthesis retry on truncation/low-quality with failure summary; cite node runs concurrent URL liveness check; `_deepen_thin_sections` expands all thin sections in parallel (max 3 concurrent LLM calls); persistence calls in each node parallelized via `asyncio.gather`.
+**Pipeline**: LangGraph `StateGraph` with **7 async nodes** in [src/backend/graph.py](src/backend/graph.py). Flow: `init → plan → split → subagents → reflection → (loop or proceed) → synthesize → cite → END`. Reflection loops back when the score is **below** the threshold, and always for failed subtasks and for reports measured as too short or under-cited, within `max_iterations`. Follow-up subtasks get new unique ids; a retried subtask keeps its id and its evidence. Persistence calls in each node are parallelized via `asyncio.gather`.
 
-**State**: `ResearchState` (TypedDict in [src/backend/models.py](src/backend/models.py)) — holds query, plan (dict), subtasks, subagent reports, sources, iteration count, cited report, memory, query_cache, synthesis_retry_count, context_compress_retries, keep_tool_results, **document_collections**. `research_plan` is now a structured dict with `dimensions`, `output_structure`, `methodology`. Additionally maintains `_subtask_report_map: dict[str, str]` (subtask_id → report) for precise deduplication when reflection re-runs subtasks.
+**State**: `ResearchState` (TypedDict in [src/backend/models.py](src/backend/models.py)) — query, depth profile, plan, subtasks, subagent reports, sources, iteration count, cited report, usage, document_collections, and `_subtask_report_map: dict[str, str]` (subtask_id → report) for deduplication when reflection re-runs subtasks.
 
-**LLM routing** ([src/backend/config.py](src/backend/config.py)): Priority chain: env var > `~/.deep-research/config.yaml` > built-in default. 7 roles (planner, splitter, subagent, evaluator, coordinator, reflection, citation) can each use a different provider+model. Config supports `${VAR}` env substitution. Six built-in providers: mimo, openai, anthropic, gemini, deepseek, openrouter. `chat()` in `llm.py` shallow-copies messages list before modification to prevent date prefix accumulation across calls.
+**LLM routing** ([src/backend/config.py](src/backend/config.py)): one OpenAI-compatible endpoint per install; each role (planner, splitter, subagent, evaluator, coordinator, reflection) can use a different model and `reasoning_effort` on it. Presets: gemini, openai, openrouter, anthropic, deepseek. The older `providers:`/`default:` layout is still read. `chat()` shallow-copies messages before adding the date.
 
-**Search** ([src/backend/search.py](src/backend/search.py)): SearXNG (self-hosted, 70+ engines aggregated) via async aiohttp with connection pool (`TCPConnector(limit=30, limit_per_host=10)`). No API key needed. Content extraction: three-tier pipeline — (1) `trafilatura` fast path (~0.2s, handles 80-90% of static pages); (2) Crawl4AI browser pool (shared singleton `AsyncWebCrawler` with `Semaphore(4)`, ~4s) for JS-rendered pages; (3) Chrome fallback (standalone, ~6s). PDF extraction uses shared aiohttp pool (not `requests.get`).
+**Search** ([src/backend/search.py](src/backend/search.py)): SearXNG (self-hosted) via async aiohttp with a connection pool (`TCPConnector(limit=30, limit_per_host=10)`). No API key needed. Setup: [docs/searxng-setup.md](docs/searxng-setup.md). Pages: direct download (~0.2s) → shared Crawl4AI browser with `Semaphore(4)` (~4s) → standalone Chrome (~6s).
 
 **RAG / Document Library** ([src/backend/document_store.py](src/backend/document_store.py)):
 - **Singleton**: Use `get_document_store()` to get shared instance (avoids re-creating ChromaClient per call)
 - **Vector DB**: Chroma (file-persistent, `~/.deep-research/chroma/`)
-- **Embedding**: BAAI/bge-small-zh-v1.5 (384-dim, ~50MB, Chinese-optimized)
+- **Embedding**: `library.embedding_model`, default BAAI/bge-small-zh-v1.5 (Chinese-optimized)
 - **Keyword search**: bm25s + jieba Chinese tokenization
 - **Fusion**: RRF (Reciprocal Rank Fusion, k=60)
 - **Hybrid flow**: Chroma vector search + bm25s keyword search run **concurrently** → RRF fusion → Top-K chunks
@@ -73,17 +77,12 @@ curl "http://127.0.0.1:8080/search?q=test&format=json"  # verify
 **Agents** ([src/backend/subagent.py](src/backend/subagent.py), [src/backend/planning.py](src/backend/planning.py), [src/backend/synthesis.py](src/backend/synthesis.py)):
 - `generate_research_plan`: Structured JSON output with dimensions (name, scope, keywords, source_types) + output_structure
 - `split_into_subtasks`: Self-heal — JSON parse failure feeds error back to LLM for retry; falls back to dimension-per-subtask
-- `generate_search_queries`: **Rules-based** (no LLM) — keywords × source_type modifiers + fuzzy Jaccard dedup. Fallback to title if no keywords.
-- `batch_evaluate_sources`: All batches evaluated **in parallel** via `asyncio.gather` — scores quality AND decides full_text in one response per batch (merged SOURCE_EVALUATE prompt)
-- `run_subagent`: 6-step flow — rules queries → SearXNG search (query cache + empty-result rollback) + **document library hybrid search** → evaluate+select (parallel batches) → `extract_async()` (trafilatura fast path → Crawl4AI browser pool → Chrome fallback) → build evidence (keep_tool_results compression) → write report with `[src: url]` markers. Retries on empty report or missing citations.
-- `synthesize_report`: Single-pass LLM with max_tokens=30000, 6-round truncation continuation, failure_summary inject for retry. Fallback to concatenation. `_deepen_thin_sections` expands all thin sections **in parallel** (max 3 concurrent LLM calls via `asyncio.Semaphore`); replacement ensures trailing `\n\n` to prevent heading粘连.
-- `add_citations`: **Rule-based** (no LLM) — parses `[src: url]`, normalizes URLs, deduplicates, assigns `[^n]`, generates References, concurrently verifies URL accessibility via trafilatura, marks unverified sources. **Auto strips duplicate References/Sources sections generated by LLM**.
-- `_generate_failure_summary`: Generates compact post-mortem for synthesis retry (what happened, covered, missing, remaining findings)
-- `_verify_citation_urls`: Concurrent 8-way trafilatura fetch to check URL liveness (10s timeout each). `file://` paths checked with `Path.exists()`.
+- `evaluate_sources` (tools.py): scores the not-yet-scored sources of the store in parallel batches and marks which to read in full
+- `run_subagent`: ReAct loop over search (several queries per round), document library, `evaluate_sources`, `fetch_fulltext` and `submit_report`. The model refers to sources by URL and never retypes them. `submit_report` writes the report from the most relevant passages of the evidence store.
+- `synthesize_report`: Single pass, truncation continuation, thin sections expanded in parallel, compliance check. Raises if there are no reports; falls back to concatenation if the model fails.
+- `add_citations`: **Rule-based** (no LLM) — see synthesis.py above. Repeats within a paragraph keep the last marker. LLM-written References sections are stripped.
 - `_continue_if_truncated`: Detects missing end_marker, sends continuation prompts with tail context
-- `_refine_queries_if_needed`: Re-searches when avg quality < 0.5 and < 3 high-quality sources
-- `_enforce_source_diversity`: Caps 3 sources per domain. `file://` URLs use file parent path as domain to avoid same-library documents being incorrectly limited.
-- `query_similarity`: Jaccard word-token similarity for fuzzy query dedup
+- `enforce_source_diversity`: Caps sources per domain (`max_sources_per_domain`). Library documents are grouped by their own path.
 - `generate_broader_queries`: Strips modifiers for empty-result fallback queries
 
 **Persistence** ([src/backend/persistence.py](src/backend/persistence.py)): Local SQLite at `~/.deep-research/history.db`. Thread-local connection pool with WAL mode + 8MB cache (no new connection per operation). `close_connections()` for shutdown cleanup. **Eight tables**: `runs`, `checkpoints`, `sources`, `subagent_reports`, `collections`, `documents`, `trace_logs`, `llm_calls`. Checkpoints written after every pipeline phase. Sources and subagent reports persisted during subagent completion. Trace logs and LLM call records written via `tracing.py` (contextvar-scoped). All persistence calls in `graph.py` nodes parallelized via `asyncio.gather`.
@@ -136,8 +135,9 @@ curl "http://127.0.0.1:8080/search?q=test&format=json"  # verify
 
 - SearXNG must be running for search to work (`docker compose up -d` in `~/searxng/`)
 - Start server with `uv run uvicorn src.backend.server:app --host 127.0.0.1 --port 8787`, then open `http://127.0.0.1:8787` in browser
-- Content extraction: trafilatura fast path → Crawl4AI browser pool → Chrome fallback; no paid scraping APIs
+- Content extraction: direct download → Crawl4AI browser pool → Chrome fallback; no paid scraping APIs
+- Text from web pages and documents is untrusted: wrap it as data in prompts, and render reports only through DOMPurify
 - Connection pools: Crawl4AI browser pool, aiohttp HTTP pool, SQLite thread-local pool — do NOT create new connections per call
 - `DocumentStore`: Use `get_document_store()` singleton, do NOT instantiate `DocumentStore()` directly
-- `save_config()` must preserve `providers` and other unmanaged sections in config.yaml
+- `save_config()` must preserve `providers` and other unmanaged settings, and must not write environment keys to disk
 - LLM messages: Always shallow-copy messages list before modification (date prefix injection in `chat()`)

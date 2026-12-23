@@ -2,7 +2,7 @@
 
 let inputDepth = 2;
 let selectedModel = '';
-let outputLanguage = 'zh';
+let outputLanguage = 'auto';
 let _selectedCollections = [];
 
 let _streamController = null;
@@ -16,6 +16,8 @@ async function startResearch() {
   document.getElementById('btn-start').disabled = true;
 
   store.reset();
+  store.set('currentRunId', '');
+  resetTimeline();
   store.set('running', true);
   store.set('startTime', Date.now());
 
@@ -102,11 +104,11 @@ function initInputPage() {
       const hintEl = document.getElementById('depth-hint');
       if (hintEl) {
         const hints = {
-          1: '快速认知',
-          2: '均衡模式',
-          3: '深度研究',
+          1: 'Quick',
+          2: 'Balanced',
+          3: 'Deep',
         };
-        hintEl.textContent = hints[inputDepth] || '均衡模式';
+        hintEl.textContent = hints[inputDepth] || 'Balanced';
       }
     });
   });

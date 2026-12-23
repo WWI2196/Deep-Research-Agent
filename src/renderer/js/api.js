@@ -59,6 +59,9 @@ function startResearchStream(query, depth, model, documentCollections, outputLan
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      // Kept across reads: one event can arrive split over several chunks
+      let currentEvent = null;
+      let currentData = '';
 
       while (true) {
         const { done, value } = await reader.read();
@@ -67,8 +70,6 @@ function startResearchStream(query, depth, model, documentCollections, outputLan
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';
 
-        let currentEvent = null;
-        let currentData = '';
         for (const line of lines) {
           if (line.startsWith('event: ')) {
             currentEvent = line.slice(7).trim();

@@ -6,6 +6,7 @@ All public methods are async; blocking IO runs via asyncio.to_thread.
 import asyncio
 import json
 import logging
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -14,17 +15,18 @@ import bm25s
 import chromadb
 import jieba
 
+from .config import get_config
 from .document_parser import parse_document
 from .persistence import (
-    persist_collection,
-    persist_document,
     delete_collection_db,
     delete_document_db,
+    get_collection_db,
+    get_document_db,
     list_collections_db,
     list_documents_db,
-    get_collection_db,
+    persist_collection,
+    persist_document,
     update_document_status,
-    get_document_db,
 )
 from .tracing import trace
 
@@ -82,6 +84,74 @@ def _split_text(text: str, chunk_size: int = _CHUNK_SIZE, overlap: int = _CHUNK_
     return result
 
 
+def _heading_paths(text: str, chunks: list[str]) -> list[str]:
+    """For each chunk, the markdown headings it sits under, outermost first."""
+    headings = [
+        (m.start(), len(m.group(1)), m.group(2).strip())
+        for m in re.finditer(r"^(#{1,6})\s+(.+)$", text, flags=re.MULTILINE)
+    ]
+    paths: list[str] = []
+    position = 0
+    for chunk in chunks:
+        # Chunks appear in order. Match on the start only: splitting trims whitespace.
+        found = text.find(chunk[:60], position)
+        position = found if found >= 0 else position
+        path: dict[int, str] = {}
+        for start, level, title in headings:
+            if start > position:
+                break
+            path = {lv: t for lv, t in path.items() if lv < level}
+            path[level] = title
+        paths.append(" > ".join(path.values()))
+    return paths
+
+
+async def _describe_chunks(text: str, chunks: list[str]) -> list[str]:
+    """Ask the LLM for a sentence or two placing each chunk within its document.
+
+    This is the "contextual retrieval" step. The document comes first and is the same
+    for every chunk, so providers with prompt caching charge little for repeats. A chunk
+    whose call fails is indexed without a description.
+    """
+    from .llm import chat
+
+    document = text[:100_000]
+
+    async def _describe(chunk: str) -> str:
+        try:
+            answer = await chat(
+                role="evaluator",
+                messages=[{"role": "user", "content": (
+                    f"<document>\n{document}\n</document>\n\n"
+                    f"Here is a chunk from that document:\n<chunk>\n{chunk}\n</chunk>\n\n"
+                    "Write one or two sentences placing this chunk within the document, to help "
+                    "a search engine find it. Name the subject, and the entity or period it is "
+                    "about if the chunk leaves them out. Use the document's language. Reply with "
+                    "those sentences only."
+                )}],
+                temperature=0.0,
+            )
+            return answer.strip()[:600]
+        except Exception as exc:
+            logger.warning("Could not describe a chunk: %s", exc)
+            return ""
+
+    # The first call fills the prompt cache for the rest
+    first = await _describe(chunks[0])
+    return [first, *await asyncio.gather(*map(_describe, chunks[1:]))]
+
+
+async def _chunk_contexts(doc_name: str, text: str, chunks: list[str]) -> list[str]:
+    """Context stored with each chunk and indexed in front of it, but not shown as its text."""
+    contexts = [
+        f"{doc_name} > {path}" if path else doc_name for path in _heading_paths(text, chunks)
+    ]
+    if get_config().contextual_chunks:
+        described = await _describe_chunks(text, chunks)
+        contexts = [f"{c}\n{d}" if d else c for c, d in zip(contexts, described)]
+    return contexts
+
+
 def _tokenize_chinese(text: str) -> list[str]:
     return list(jieba.cut(text))
 
@@ -134,10 +204,9 @@ class DocumentStore:
             if self._embedding_model is not None:
                 return self._embedding_model
             from sentence_transformers import SentenceTransformer
-            self._embedding_model = await asyncio.to_thread(
-                SentenceTransformer, "BAAI/bge-small-zh-v1.5"
-            )
-            logger.info("Loaded embedding model: BAAI/bge-small-zh-v1.5")
+            name = get_config().embedding_model
+            self._embedding_model = await asyncio.to_thread(SentenceTransformer, name)
+            logger.info("Loaded embedding model: %s", name)
         return self._embedding_model
 
     # ── collection CRUD ─────────────────────────────────────────
@@ -238,7 +307,10 @@ class DocumentStore:
 
         # Launch background indexing
         task = asyncio.create_task(
-            self._process_document(collection_id, doc_id, doc_name, str(dest_path), ext, category, tags)
+            self._process_document(
+                collection_id, doc_id, doc_name, str(dest_path), ext, category, tags,
+            ),
+            name=f"index-{doc_id}",
         )
         self._pending_tasks.add(task)
         task.add_done_callback(self._pending_tasks.discard)
@@ -286,7 +358,10 @@ class DocumentStore:
 
                 # Embed and add to Chroma
                 model = await self._get_embedding_model()
-                embeddings = await asyncio.to_thread(model.encode, chunks)
+                contexts = await _chunk_contexts(doc_name, text, chunks)
+                embeddings = await asyncio.to_thread(
+                    model.encode, [f"{ctx}\n{chunk}" for ctx, chunk in zip(contexts, chunks)],
+                )
 
                 chunk_ids = [f"{doc_id}_chunk_{i}" for i in range(len(chunks))]
                 metadatas = [
@@ -299,6 +374,7 @@ class DocumentStore:
                         "total_chunks": len(chunks),
                         "source_type": ext.lstrip("."),
                         "file_path": dest_path,
+                        "context": contexts[i],
                     }
                     for i in range(len(chunks))
                 ]
@@ -490,8 +566,9 @@ class DocumentStore:
             return
 
         # Tokenize Chinese
+        contexts = [(meta or {}).get("context", "") for meta in all_data["metadatas"]]
         tokenized_corpus = bm25s.tokenize([
-            " ".join(_tokenize_chinese(doc)) for doc in documents
+            " ".join(_tokenize_chinese(f"{ctx}\n{doc}")) for ctx, doc in zip(contexts, documents)
         ])
 
         retriever = bm25s.BM25()
@@ -579,11 +656,13 @@ class DocumentStore:
                 corpus_ids = list(corpus_map.keys())
                 query_tokens = bm25s.tokenize(" ".join(_tokenize_chinese(query_text)))
                 bm25_k = min(top_k * 2, len(corpus_ids))
-                results, _scores = await asyncio.to_thread(retriever.retrieve, query_tokens, k=bm25_k)
+                results, scores = await asyncio.to_thread(retriever.retrieve, query_tokens, k=bm25_k)
                 bm25_ranking: list[tuple[str, int]] = []
                 bm25_text: dict[str, str] = {}
-                for rank, idx in enumerate(results[0], start=1):
-                    if idx < len(corpus_ids):
+                for rank, (idx, score) in enumerate(zip(results[0], scores[0]), start=1):
+                    # A zero score shares no word with the query. Ranking it anyway would
+                    # let it outscore a real match once the two lists are fused.
+                    if score > 0 and idx < len(corpus_ids):
                         cid = corpus_ids[idx]
                         bm25_ranking.append((cid, rank))
                         bm25_text[cid] = corpus_map[cid].get("text", "")
@@ -635,29 +714,22 @@ class DocumentStore:
             ],
         }, level="debug")
 
+        # Keyword-only hits come without metadata, which holds their document name and path
+        missing = [cid for cid in sorted_ids if cid not in vector_meta]
+        if missing:
+            found = await asyncio.to_thread(collection.get, ids=missing, include=["metadatas"])
+            vector_meta.update(zip(found["ids"], found["metadatas"]))
+        if category_filter:
+            sorted_ids = [
+                cid for cid in sorted_ids
+                if vector_meta.get(cid, {}).get("category") == category_filter
+            ]
+
         # ── assemble results ──
         output: list[dict[str, Any]] = []
         for cid in sorted_ids[:top_k]:
             meta = vector_meta.get(cid, {})
             text = vector_text.get(cid) or bm25_text.get(cid, "")
-
-            # Apply category filter post-RRF if BM25 results lack metadata
-            if category_filter and meta.get("category") != category_filter:
-                # Try to load metadata from Chroma for BM25-only hits
-                if not meta:
-                    try:
-                        chroma_meta = await asyncio.to_thread(
-                            collection.get, ids=[cid], include=["metadatas"]
-                        )
-                        meta_list = chroma_meta.get("metadatas", [[]])[0]
-                        if meta_list:
-                            meta = meta_list[0]
-                        if meta.get("category") != category_filter:
-                            continue
-                    except Exception:
-                        continue
-                else:
-                    continue
 
             output.append({
                 "chunk_id": cid,

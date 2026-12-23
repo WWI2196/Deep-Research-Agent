@@ -15,6 +15,7 @@ const PHASE_LABELS = {
 function createStore() {
   const _state = {
     running: false,
+    currentRunId: '',
     currentPhase: '',
     error: null,
     planPreview: '',
