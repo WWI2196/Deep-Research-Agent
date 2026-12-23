@@ -656,11 +656,13 @@ class DocumentStore:
                 corpus_ids = list(corpus_map.keys())
                 query_tokens = bm25s.tokenize(" ".join(_tokenize_chinese(query_text)))
                 bm25_k = min(top_k * 2, len(corpus_ids))
-                results, _scores = await asyncio.to_thread(retriever.retrieve, query_tokens, k=bm25_k)
+                results, scores = await asyncio.to_thread(retriever.retrieve, query_tokens, k=bm25_k)
                 bm25_ranking: list[tuple[str, int]] = []
                 bm25_text: dict[str, str] = {}
-                for rank, idx in enumerate(results[0], start=1):
-                    if idx < len(corpus_ids):
+                for rank, (idx, score) in enumerate(zip(results[0], scores[0]), start=1):
+                    # A zero score shares no word with the query. Ranking it anyway would
+                    # let it outscore a real match once the two lists are fused.
+                    if score > 0 and idx < len(corpus_ids):
                         cid = corpus_ids[idx]
                         bm25_ranking.append((cid, rank))
                         bm25_text[cid] = corpus_map[cid].get("text", "")

@@ -279,12 +279,18 @@ def save_config(cfg: AppConfig) -> None:
         with open(CONFIG_PATH) as f:
             existing = yaml.safe_load(f) or {}
 
-    existing["llm"] = {
-        **(existing.get("llm") or {}),
-        "base_url": cfg.base_url,
-        "api_key": cfg.api_key,
-        "model": cfg.default_model,
+    # Write only what changed, so a key that comes from the environment (or a ${VAR}
+    # reference to one) is not copied into the file.
+    current = load_config()
+    changed = {
+        yaml_key: getattr(cfg, attr)
+        for yaml_key, attr in (
+            ("base_url", "base_url"), ("api_key", "api_key"), ("model", "default_model"),
+        )
+        if getattr(cfg, attr) != getattr(current, attr)
     }
+    if changed:
+        existing["llm"] = {**(_llm_section(existing)), **changed}
     existing["roles"] = {name: rc.to_dict() for name, rc in cfg.roles.items()}
     existing["research"] = {
         **(existing.get("research") or {}),
