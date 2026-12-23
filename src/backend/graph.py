@@ -3,13 +3,23 @@
 import asyncio
 import json
 import logging
+import re
 import uuid
+from pathlib import Path
 from typing import Any
 
 from langgraph.graph import END, StateGraph
 
+from . import search as search_mod
 from .config import get_config
-from .helpers import extract_json, needs_continuation
+from .evidence import EvidenceStore, select_passages
+from .helpers import (
+    canonical_url,
+    extract_json,
+    format_requirements,
+    needs_continuation,
+    resolve_output_language,
+)
 from .llm import chat
 from .models import DepthProfile, ResearchState, get_depth_profile
 from .persistence import (
@@ -17,13 +27,14 @@ from .persistence import (
     persist_run,
     persist_source,
     persist_subagent_report,
-    update_run_status,  # noqa: F401 — used by server.py tests
+    update_run_status,
 )
-from .planning import generate_research_plan, split_into_subtasks
+from .planning import assign_unique_ids, generate_research_plan, split_into_subtasks
 from .prompts import REFLECTION
 from .subagent import run_subagents_parallel
 from .synthesis import add_citations, synthesize_report
 from .tracing import current_phase, current_run_id, trace
+from .usage import UsageMeter, current_usage
 
 logger = logging.getLogger(__name__)
 
@@ -34,11 +45,57 @@ PHASE_WEIGHTS = {
 TOTAL_WEIGHT = sum(PHASE_WEIGHTS.values())
 
 
+def _merge_sources(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate by page (or document), preferring the copy that was read in full."""
+    ranked = sorted(
+        sources, key=lambda x: (bool(x.get("opened")), x.get("quality_score", 0)), reverse=True,
+    )
+    unique: dict[str, dict[str, Any]] = {}
+    for src in ranked:
+        url = src.get("url")
+        if not url:
+            continue
+        if url.startswith(("file://", "doc://")):
+            key = f"doc:{src.get('doc_id') or Path(url).stem}"
+        else:
+            key = canonical_url(url)
+        unique.setdefault(key, src)
+    return list(unique.values())
+
+
+def _measure_reports(
+    subtasks: list[dict[str, Any]], report_map: dict[str, str], profile: DepthProfile,
+) -> tuple[list[str], dict[str, str]]:
+    """Return one factual line per subtask, and {subtask_id: problem} for unusable reports."""
+    facts: list[str] = []
+    problems: dict[str, str] = {}
+    for task in subtasks:
+        report = report_map.get(task["id"])
+        if report is None:
+            facts.append(f"- {task['id']} ({task.get('title', '')}): FAILED, no report")
+            continue
+        citations = len(set(re.findall(r"\[src:\s*([^\]]+)\]", report)))
+        facts.append(
+            f"- {task['id']} ({task.get('title', '')}): {len(report)} characters, "
+            f"{citations} distinct sources cited"
+        )
+        if len(report) < profile.min_report_chars or citations < profile.min_report_citations:
+            problems[task["id"]] = (
+                f"The first report was too thin ({len(report)} characters, {citations} sources). "
+                "Find more sources and cover the objective in depth."
+            )
+    return facts, problems
+
+
 async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None) -> dict[str, Any]:
     """Build the LangGraph state machine and run it, emitting events along the way."""
 
     current_run_id.set(state.get("run_id", ""))
     cfg = get_config()
+    usage = UsageMeter()
+    current_usage.set(usage)
+    run_cache = search_mod.RunCache()  # searches and pages shared by the whole run
+    evidence: dict[str, EvidenceStore] = {}  # by subtask, so a second pass builds on the first
     completed_weight = 0
 
     async def _check_cancelled() -> None:
@@ -66,27 +123,27 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
         depth = s.get("depth", 2)
         depth_profile = get_depth_profile(depth)
         s["depth_profile"] = depth_profile
-        s["max_iterations"] = depth_profile.max_iterations
-        s["quality_threshold"] = depth_profile.quality_threshold
+        # Values set on the request win over the depth profile
+        s["max_iterations"] = s.get("max_iterations") or depth_profile.max_iterations
+        s["quality_threshold"] = s.get("quality_threshold") or depth_profile.quality_threshold
 
         s["research_complete"] = False
         s["memory"] = {}
-        s["synthesis_retry_count"] = 0
-        s["synthesis_failure_summary"] = ""
+        s["reflection_rounds"] = 0
+        s["supplemented_subtasks"] = []
         s["context_compress_retries"] = (
             s.get("context_compress_retries") or cfg.context_compress_retries
         )
         s["keep_tool_results"] = s.get("keep_tool_results") or cfg.keep_tool_results
-        s["query_cache"] = {}
         s["document_collections"] = s.get("document_collections") or []
-        s["output_language"] = s.get("output_language", "zh")
+        s["output_language"] = resolve_output_language(
+            s.get("output_language") or cfg.output_language, s["user_query"],
+        )
         s["bench_format"] = s.get("bench_format", False)
         s["gap_instructions"] = []
         s["tool_call_history"] = []
         s["_subtask_report_map"] = {}
-        # Seed current_quality_score to threshold so depth-1 (single iteration)
-        # does not falsely trigger a low-quality retry when reflection is skipped.
-        s["current_quality_score"] = depth_profile.quality_threshold
+        s["current_quality_score"] = 0.0
 
         await trace("init", "node_enter", "Entering init node", {"run_id": s["run_id"], "query": s["user_query"], "depth": depth})
         await _emit({"type": "phase-update", "phase": "init",
@@ -99,6 +156,16 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
             persist_run(s["run_id"], s["user_query"], cfg.base_url, cfg.default_model),
             persist_checkpoint(s["run_id"], "init", s),
         )
+
+        # Find out now, not after paying for a plan, that web search cannot work
+        try:
+            await search_mod.check_search()
+        except search_mod.SearchUnavailableError as exc:
+            if not s["document_collections"]:
+                raise
+            await trace("init", "search_unavailable", str(exc), level="warning")
+            await _emit({"type": "warning", "phase": "init",
+                   "message": f"{exc} Continuing with your documents only."})
         return s
 
     async def _plan_node(s: ResearchState) -> ResearchState:
@@ -112,6 +179,8 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
             s["user_query"],
             document_collections=s.get("document_collections") or None,
             depth_profile=depth_profile,
+            cache=run_cache,
+            output_language=s["output_language"],
         )
         s["research_plan"] = plan
         s["plan_methodology"] = plan.get("methodology", "")
@@ -171,7 +240,6 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
                 "keywords": plan.get("dimensions", [{}])[0].get("keywords", []) if plan.get("dimensions") else [],
                 "source_types": "academic, official, news",
                 "boundaries": "",
-                "estimated_searches": 10,
             }]
             await trace("split", "node_exit", "Subtasks fallback", {"count": len(s["subtasks"])})
 
@@ -201,10 +269,7 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
             await trace("subagents", "node_exit", "No subagents to run")
             return s
 
-        # Use depth profile for search budget
-        budget = depth_profile.search_budget_per_subagent
-
-        await trace("subagents", "node_enter", f"Running {len(to_run)} subagents (iteration {iteration + 1})", {"budget": budget, "document_collections": s.get("document_collections", []), "depth": s.get("depth", 2)})
+        await trace("subagents", "node_enter", f"Running {len(to_run)} subagents (iteration {iteration + 1})", {"document_collections": s.get("document_collections", []), "depth": s.get("depth", 2)})
         await _emit({"type": "phase-update", "phase": "subagents",
                "message": f"Running {len(to_run)} subagents (iteration {iteration + 1})..."})
         await _emit({"type": "subagents-launch", "iteration": iteration + 1, "total_agents": len(to_run),
@@ -213,9 +278,12 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
                                   for t in to_run]})
 
         results = await run_subagents_parallel(
-            s["user_query"], json.dumps(s.get("research_plan", {}), ensure_ascii=False),
-            to_run, budget,
-            query_cache=s.get("query_cache", {}),
+            s["user_query"],
+            to_run,
+            requirements=s.get("requirements"),
+            output_language=s["output_language"],
+            cache=run_cache,
+            evidence=evidence,
             document_collections=s.get("document_collections", []),
             gap_instructions=s.get("gap_instructions", []),
             depth_profile=depth_profile,
@@ -246,31 +314,7 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
         new_completed = [r["subtask_id"] for r in new_raw]
         s["completed_subtasks"] = list(completed | set(new_completed))
 
-        all_sources = existing_sources + results["sources"]
-        seen_urls: set[str] = set()
-        seen_doc_ids: set[str] = set()
-        unique: list[dict] = []
-        for src in sorted(all_sources, key=lambda x: x.get("quality_score", 0), reverse=True):
-            u = src.get("url")
-            if not u:
-                continue
-            # For document library sources, deduplicate by doc_id
-            if u.startswith("file://") or u.startswith("doc://"):
-                doc_id = src.get("doc_id", "")
-                if not doc_id:
-                    # Fallback: extract doc_id from URL (filename without extension)
-                    from pathlib import Path
-                    doc_id = Path(u).stem
-                if doc_id and doc_id not in seen_doc_ids:
-                    seen_doc_ids.add(doc_id)
-                    seen_urls.add(u)
-                    unique.append(src)
-            else:
-                # Web sources: deduplicate by URL as before
-                if u not in seen_urls:
-                    seen_urls.add(u)
-                    unique.append(src)
-        s["sources"] = unique
+        s["sources"] = _merge_sources(existing_sources + results["sources"])
         s["iteration_count"] = iteration + 1
 
         # Emit per-subagent events (sequential for SSE ordering), then persist in parallel
@@ -331,38 +375,14 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
         await _check_cancelled()
         depth_profile: DepthProfile = s.get("depth_profile", get_depth_profile(2))
         iteration = s.get("iteration_count", 0)
-        max_iter = depth_profile.max_iterations
+        max_iter = s["max_iterations"]
         reports = s.get("subagent_reports", [])
         subtasks = s.get("subtasks", [])
-        past = ", ".join(f"{t.get('id')}: {t.get('title')}" for t in subtasks)
-
         if iteration >= max_iter:
-            quality = s.get("current_quality_score", 0.0)
-            threshold = depth_profile.quality_threshold
-            retry_count = s.get("synthesis_retry_count", 0)
-            max_retries = s.get("context_compress_retries", cfg.context_compress_retries)
-
-            if quality < threshold and retry_count < max_retries:
-                from .synthesis import _generate_failure_summary
-                summary = await _generate_failure_summary(
-                    user_query=s["user_query"],
-                    research_plan=json.dumps(s.get("research_plan", {}), ensure_ascii=False),
-                    reports=s.get("subagent_reports", []),
-                    partial_report="",
-                    reason=f"low-quality ({quality:.2f} below threshold {threshold})",
-                    chat_fn=chat,
-                )
-                s["synthesis_failure_summary"] = summary
-                s["synthesis_retry_count"] = retry_count + 1
-                await _emit({"type": "reflection-decision", "decision": "low-quality-retry",
-                       "quality_score": quality, "threshold": threshold,
-                       "iteration": iteration, "retry_count": retry_count + 1})
-                await trace("reflection", "decision", "Low quality retry", {"quality": quality, "threshold": threshold, "retry_count": retry_count + 1})
-            else:
-                await _emit({"type": "reflection-decision", "decision": "max-iterations-reached",
-                       "iteration": iteration})
-                await trace("reflection", "decision", "Max iterations reached", {"iteration": iteration})
-
+            await _emit({"type": "reflection-decision", "decision": "max-iterations-reached",
+                   "iteration": iteration})
+            await trace("reflection", "decision", "Max iterations reached",
+                        {"iteration": iteration})
             s["research_complete"] = True
             await trace("reflection", "node_exit", "Reflection complete (max iterations)")
             return s
@@ -372,108 +392,101 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
                "message": f"Reflecting (iter {iteration}/{max_iter})..."})
 
         try:
-            plan_dims = json.dumps(
-                s.get("research_plan", {}).get("dimensions", []),
-                ensure_ascii=False
+            report_map = s.get("_subtask_report_map", {})
+            facts, problems = _measure_reports(subtasks, report_map, depth_profile)
+            excerpt = depth_profile.max_input_chars // max(len(report_map), 1)
+            titles = {t["id"]: t.get("title", "") for t in subtasks}
+            review = "\n\n---\n\n".join(
+                f"Subtask {sid} ({titles.get(sid, '')}):\n"
+                + select_passages(text, s["user_query"], excerpt)
+                for sid, text in report_map.items()
             )
-            truncated = "\n\n".join(r[:3000] for r in reports)
+            plan_dims = json.dumps(
+                s.get("research_plan", {}).get("dimensions", []), ensure_ascii=False,
+            )
             response = await chat(
                 role="reflection",
-                messages=[{
-                    "role": "user",
-                    "content": REFLECTION.format(
-                        user_query=s["user_query"],
-                        research_plan=plan_dims,
-                        methodology=s.get("plan_methodology", ""),
-                        past_subtasks=past,
-                        subagent_reports=truncated,
-                        quality_threshold=s.get("quality_threshold", 0.65),
-                    ) + "\n\nReturn ONLY valid JSON.",
-                }],
+                messages=[
+                    {"role": "system", "content": REFLECTION},
+                    {"role": "user", "content": (
+                        f"User query: {s['user_query']}\n\n"
+                        f"User requirements:\n{format_requirements(s.get('requirements'))}\n\n"
+                        f"Plan dimensions: {plan_dims}\n\n"
+                        f"Research approach: {s.get('plan_methodology', '')}\n\n"
+                        f"Quality threshold: {s['quality_threshold']}\n\n"
+                        "Measured facts:\n" + "\n".join(facts) + "\n\n"
+                        f"Reports:\n{review}"
+                    )},
+                ],
             )
-            content = response.strip()
-            new_subtasks = []
             try:
-                payload = json.loads(content)
+                payload = json.loads(extract_json(response), strict=False)
             except json.JSONDecodeError:
-                ext = extract_json(content)
-                if ext:
-                    try:
-                        payload = json.loads(ext)
-                    except json.JSONDecodeError:
-                        payload = {}
-                else:
-                    payload = {}
+                logger.warning("Reflection returned invalid JSON; using measured facts only")
+                payload = {}
 
-            # Extract gaps — limit based on depth profile
-            raw_gaps = payload.get("gaps", [])[:depth_profile.max_gaps]
-            new_subtasks: list[dict[str, Any]] = []
-            new_gap_instructions: list[dict[str, Any]] = []
-            re_run_subtask_ids: set[str] = set()
-
-            for gap in raw_gaps:
-                gap_type = gap.get("gap_type", "new_subtask")
-                st = gap.get("subtask", {})
-
-                if gap_type == "supplement_existing":
-                    target_id = gap.get("target_subtask_id", "")
-                    # Validate target exists among completed subtasks
-                    if target_id and target_id in s.get("completed_subtasks", []):
-                        new_gap_instructions.append({
-                            "target_subtask_id": target_id,
-                            "gap_type": gap.get("gap_detail", "missing_evidence"),
-                            "description": gap.get("gap_detail", ""),
-                            "suggested_queries": gap.get("suggested_queries", []),
-                        })
-                        re_run_subtask_ids.add(target_id)
-                    elif st.get("title"):
-                        # Fallback: treat as new subtask if target not found
-                        if not st.get("id"):
-                            st["id"] = f"gap-fallback-{len(new_subtasks)}"
-                        new_subtasks.append(st)
-                else:
-                    # new_subtask (default)
-                    if st.get("title"):
-                        if not st.get("id"):
-                            st["id"] = f"gap-{len(new_subtasks)}"
-                        new_subtasks.append(st)
-
-            overall = payload.get("overall_score", 0)
-            previous_score = s.get("current_quality_score", 0.0)
-            s["current_quality_score"] = overall
-
-            # Minimum improvement gate: if score gain is too small, skip gap creation
-            if overall - previous_score < depth_profile.min_improvement_gate:
-                new_subtasks.clear()
-                new_gap_instructions.clear()
-                re_run_subtask_ids.clear()
-
-            # Limit supplement_existing to once per target_subtask_id
             supplemented = set(s.get("supplemented_subtasks", []))
-            filtered_gap_instructions: list[dict[str, Any]] = []
-            filtered_re_run: set[str] = set()
-            for gi in new_gap_instructions:
-                tid = gi.get("target_subtask_id", "")
-                if tid and tid not in supplemented:
-                    filtered_gap_instructions.append(gi)
-                    filtered_re_run.add(tid)
-                    supplemented.add(tid)
-            new_gap_instructions = filtered_gap_instructions
-            re_run_subtask_ids = filtered_re_run
-            s["supplemented_subtasks"] = list(supplemented)
+            completed = set(s.get("completed_subtasks", []))
+            new_subtasks: list[dict[str, Any]] = []
+            supplements: dict[str, dict[str, Any]] = {}
 
-            # Remove re-run subtasks from completed so subagents_node will re-execute them
-            if re_run_subtask_ids:
-                s["completed_subtasks"] = [
-                    cid for cid in s.get("completed_subtasks", [])
-                    if cid not in re_run_subtask_ids
-                ]
-                s.setdefault("gap_instructions", []).extend(new_gap_instructions)
+            previous_score = s.get("current_quality_score", 0.0)
+            try:
+                overall = float(payload.get("overall_score", previous_score))
+            except (TypeError, ValueError):
+                overall = previous_score
+            if overall > 1:  # some models answer on a 0-10 scale
+                overall = min(overall / 10, 1.0)
+            s["current_quality_score"] = overall
+            s["reflection_rounds"] = s.get("reflection_rounds", 0) + 1
 
-            if new_subtasks or new_gap_instructions:
+            # Stop chasing the model's suggestions once the answer is good enough, or
+            # once the last round of extra research hardly moved the score.
+            good_enough = overall >= s["quality_threshold"]
+            stalled = (
+                s["reflection_rounds"] > 1
+                and overall - previous_score < depth_profile.min_improvement_gate
+            )
+            gaps = payload.get("gaps") or []
+            if good_enough or stalled or not isinstance(gaps, list):
+                gaps = []
+            for gap in gaps[:depth_profile.max_gaps]:
+                if not isinstance(gap, dict):
+                    continue
+                target_id = str(gap.get("target_subtask_id") or "")
+                subtask = gap.get("subtask") or {}
+                if gap.get("gap_type") == "supplement_existing" and target_id in completed:
+                    if target_id not in supplemented:
+                        supplements[target_id] = {
+                            "target_subtask_id": target_id,
+                            "description": gap.get("gap_detail", ""),
+                            "suggested_queries": gap.get("suggested_queries") or [],
+                        }
+                elif isinstance(subtask, dict) and subtask.get("title"):
+                    new_subtasks.append({
+                        **subtask, "objective": subtask.get("objective") or gap.get("gap_detail"),
+                    })
+            assign_unique_ids(new_subtasks, set(titles))
+
+            # Thin reports are redone whatever score the model gave
+            for sid, problem in problems.items():
+                if sid not in supplemented:
+                    supplements.setdefault(sid, {
+                        "target_subtask_id": sid, "description": problem, "suggested_queries": [],
+                    })
+            # Failed subtasks were never completed, so another pass picks them up as they are
+            failed_ids = [t["id"] for t in subtasks if t["id"] not in completed]
+
+            new_gap_instructions = list(supplements.values())
+            s["supplemented_subtasks"] = sorted(supplemented | set(supplements))
+            s["completed_subtasks"] = [c for c in s["completed_subtasks"] if c not in supplements]
+            s.setdefault("gap_instructions", []).extend(new_gap_instructions)
+
+            if new_subtasks or new_gap_instructions or failed_ids:
                 await _emit({"type": "reflection-decision", "decision": "gaps-found",
                        "new_subtask_count": len(new_subtasks),
                        "gap_instruction_count": len(new_gap_instructions),
+                       "retried_subtask_count": len(failed_ids),
                        "new_subtasks": [{"id": t.get("id", ""), "title": t.get("title", "")}
                                         for t in new_subtasks],
                        "overall_score": overall,
@@ -481,6 +494,7 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
                 await trace("reflection", "decision", "Gaps found", {
                     "new_subtasks": len(new_subtasks),
                     "gap_instructions": len(new_gap_instructions),
+                    "retried_subtasks": len(failed_ids),
                     "overall_score": overall,
                 })
                 s["subtasks"].extend(new_subtasks)
@@ -528,53 +542,34 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
         await _check_cancelled()
         depth_profile: DepthProfile = s.get("depth_profile", get_depth_profile(2))
         report_count = len(s.get("subagent_reports", []))
-        await trace("synthesize", "node_enter", f"Synthesizing {report_count} reports", {"report_count": report_count, "retry_count": s.get("synthesis_retry_count", 0)})
+        await trace("synthesize", "node_enter", f"Synthesizing {report_count} reports", {"report_count": report_count})
         await _emit({"type": "phase-update", "phase": "synthesize",
                "message": f"Synthesizing {report_count} reports..."})
 
         plan = s.get("research_plan", {})
         plan_text = json.dumps(plan, ensure_ascii=False)
-        failure_summary = s.get("synthesis_failure_summary", "")
-        retry_count = s.get("synthesis_retry_count", 0)
         max_retries = s.get("context_compress_retries", cfg.context_compress_retries)
 
         async def _synth_progress(done: int, total: int) -> None:
             await _emit({"type": "phase-update", "phase": "synthesize",
                    "message": f"Synthesizing reports... (deepening {done}/{total})"})
 
-        s["report"] = await synthesize_report(
-            s["user_query"], plan_text, s["subagent_reports"],
-            failure_summary=failure_summary,
-            output_language=s.get("output_language", "zh"),
-            cancel_event=cancel_event,
-            on_progress=_synth_progress,
-            requirements=s.get("requirements"),
-            depth_profile=depth_profile,
-        )
-
-        # Retry if still truncated after continuation rounds
-        if needs_continuation(s["report"]) and retry_count < max_retries and not failure_summary:
-            from .synthesis import _generate_failure_summary
-            summary = await _generate_failure_summary(
-                user_query=s["user_query"],
-                research_plan=plan_text,
-                reports=s["subagent_reports"],
-                partial_report=s["report"],
-                reason="truncated after continuation rounds",
-                chat_fn=chat,
-            )
-            s["synthesis_failure_summary"] = summary
-            s["synthesis_retry_count"] = retry_count + 1
-
-            s["report"] = await synthesize_report(
+        s["report"] = ""
+        for attempt in range(max_retries + 1):
+            draft = await synthesize_report(
                 s["user_query"], plan_text, s["subagent_reports"],
-                failure_summary=summary,
-                output_language=s.get("output_language", "zh"),
+                output_language=s["output_language"],
                 cancel_event=cancel_event,
                 on_progress=_synth_progress,
                 requirements=s.get("requirements"),
                 depth_profile=depth_profile,
             )
+            if len(draft) > len(s["report"]):
+                s["report"] = draft
+            if not needs_continuation(draft):
+                break
+            await trace("synthesize", "truncated", "Report still cut off after continuation",
+                        {"attempt": attempt + 1}, level="warning")
 
         await _emit({"type": "report-draft", "content": s["report"][:1000],
                "report_length": len(s["report"])})
@@ -598,21 +593,19 @@ async def build_and_run_graph(state: dict[str, Any], on_event, cancel_event=None
         await _emit({"type": "phase-update", "phase": "cite",
                "message": f"Adding citations from {source_count} sources..."})
 
-        if source_count == 0:
-            s["cited_report"] = s.get("report", "")
-            verification: dict[str, bool] = {}
-        else:
-            s["cited_report"], verification = await add_citations(
-                s["report"], s.get("sources", []),
-                bench_format=s.get("bench_format", False),
-            )
-        total_urls = len(verification)
-        accessible = sum(1 for v in verification.values() if v)
+        s["cited_report"], stats = add_citations(
+            s["report"], s.get("sources", []),
+            bench_format=s.get("bench_format", False),
+        )
+        s["usage"] = usage.to_dict()
         await _emit({"type": "citations-added",
                "cited_report_length": len(s["cited_report"]),
-               "urls_checked": total_urls,
-               "urls_accessible": accessible})
-        await trace("cite", "node_exit", "Citations added", {"urls_checked": total_urls, "urls_accessible": accessible, "cited_report_length": len(s["cited_report"])})
+               "sources_cited": stats["cited"],
+               "sources_opened": stats["opened"],
+               "citations_removed": len(stats["removed_unknown"])})
+        await trace("cite", "node_exit", "Citations added", {
+            **stats, "cited_report_length": len(s["cited_report"]), "usage": s["usage"],
+        })
 
         pct = _progress(completed_weight, PHASE_WEIGHTS["cite"])
         await _emit({"type": "progress", "phase": "cite", "percent": pct})

@@ -3,7 +3,7 @@
 import re
 from collections import Counter, defaultdict
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 
 def extract_json(text: str) -> str:
@@ -75,9 +75,92 @@ def strip_llm_artifacts(content: str) -> str:
     return content.strip()
 
 
-def clean_think_tags(content: str) -> str:
-    """Backward-compatible alias for strip_llm_artifacts."""
-    return strip_llm_artifacts(content)
+# ── URLs, terms and language ──────────────────────────────────────
+
+_TRACKING_PARAMS = {"gclid", "fbclid", "msclkid", "mc_cid", "mc_eid"}
+
+
+def clean_url(url: str) -> str:
+    """Trim the punctuation and text-fragment anchors LLMs leave on cited URLs."""
+    url = url.strip().rstrip(".,;:!?]}>\"'")
+    if url.endswith(")") and url.count("(") < url.count(")"):
+        url = url[:-1]
+    return url.split("#:~:text=", 1)[0]
+
+
+def canonical_url(url: str) -> str:
+    """Key under which two spellings of the same page compare equal."""
+    url = clean_url(url)
+    if not url.lower().startswith(("http://", "https://")):
+        return url
+    try:
+        parts = urlparse(url)
+    except ValueError:
+        return url
+    query = urlencode([
+        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_PARAMS
+    ])
+    host = parts.netloc.lower().removeprefix("www.")
+    return urlunparse(("https", host, parts.path.rstrip("/"), "", query, ""))
+
+
+_CJK = "\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af"
+_TERM_RE = re.compile(rf"[{_CJK}]+|[^\W_{_CJK}]+")
+_CJK_RE = re.compile(rf"[{_CJK}]")
+
+
+def tokenize_terms(text: str) -> list[str]:
+    """Lower-cased words, with CJK runs split into bigrams (they have no spaces)."""
+    terms: list[str] = []
+    for run in _TERM_RE.findall(text.lower()):
+        if _CJK_RE.match(run) and len(run) > 1:
+            terms.extend(run[i:i + 2] for i in range(len(run) - 1))
+        elif len(run) > 1:
+            terms.append(run)
+    return terms
+
+
+_LANGUAGE_NAMES = {"zh": "Chinese (中文)", "en": "English", "ja": "Japanese", "ko": "Korean"}
+
+
+def resolve_output_language(setting: str | None, query: str) -> str:
+    """Turn a language setting into the name used in prompts.
+
+    "auto" (the default) follows the language the question is written in.
+    """
+    setting = (setting or "auto").strip()
+    if setting.lower() != "auto":
+        return _LANGUAGE_NAMES.get(setting.lower(), setting)
+    if re.search(r"[\u3040-\u30ff]", query):
+        return _LANGUAGE_NAMES["ja"]
+    if re.search(r"[\uac00-\ud7af]", query):
+        return _LANGUAGE_NAMES["ko"]
+    if len(re.findall(r"[\u3400-\u9fff]", query)) >= 2:
+        return _LANGUAGE_NAMES["zh"]
+    return "the language the user's query is written in"
+
+
+def format_requirements(requirements: dict[str, Any] | None) -> str:
+    """Render the planner's extracted requirements as a short plain-text list."""
+    requirements = requirements or {}
+    lines: list[str] = []
+    for key, label in (
+        ("core_objectives", "Core objectives"),
+        ("explicit_requirements", "Explicit requirements"),
+        ("sub_questions", "Sub-questions to answer"),
+    ):
+        values = requirements.get(key) or []
+        if isinstance(values, str):
+            values = [values]
+        if values:
+            lines.append(f"{label}: {'; '.join(map(str, values))}")
+    constraints = requirements.get("scope_constraints") or {}
+    if isinstance(constraints, dict):
+        scope = [f"{k}: {v}" for k, v in constraints.items() if v]
+        if scope:
+            lines.append(f"Scope constraints: {', '.join(scope)}")
+    return "\n".join(lines)
 
 
 def pick_first_nonempty(item: dict[str, Any], keys: list[str]) -> str:
@@ -160,17 +243,6 @@ def enforce_source_diversity(
             domain_count[domain] += 1
             diverse.append(s)
     return diverse
-
-
-def query_similarity(q1: str, q2: str) -> float:
-    """Jaccard similarity between two query strings on word tokens."""
-    words1 = set(q1.lower().split())
-    words2 = set(q2.lower().split())
-    if not words1 or not words2:
-        return 0.0
-    intersection = words1 & words2
-    union = words1 | words2
-    return len(intersection) / len(union)
 
 
 def enforce_source_type_quota(
@@ -325,8 +397,6 @@ _BLOCKED_DOMAINS: set[str] = {
     "indeed.com",
     "glassdoor.com",
     "healthgrades.com",
-    "webmd.com",
-    "mayoclinic.org",
 }
 
 
@@ -345,8 +415,7 @@ def _extract_query_keywords(query: str) -> set[str]:
         "us", "them", "my", "your", "his", "its", "our", "their", "vs",
         "2024", "2025", "2026", "latest", "new", "best", "top",
     }
-    words = re.findall(r"[a-zA-Z一-鿿]+", query.lower())
-    return {w for w in words if len(w) > 1 and w not in stopwords}
+    return {w for w in tokenize_terms(query) if w not in stopwords}
 
 
 def is_relevant_result(item: dict[str, Any], query: str, min_match: int = 1) -> bool:
@@ -357,10 +426,10 @@ def is_relevant_result(item: dict[str, Any], query: str, min_match: int = 1) -> 
     """
     url = item.get("url", "")
     try:
-        domain = urlparse(url).netloc.replace("www.", "")
-    except Exception:
+        domain = (urlparse(url).hostname or "").lower()
+    except ValueError:
         domain = ""
-    if any(blocked in domain for blocked in _BLOCKED_DOMAINS):
+    if any(domain == b or domain.endswith(f".{b}") for b in _BLOCKED_DOMAINS):
         return False
 
     text = f"{item.get('title', '')} {item.get('description', '')}".lower()

@@ -4,7 +4,9 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -28,8 +30,8 @@ from .persistence import (
     get_report_content,
     get_run_by_id,
     get_run_history,
-    get_run_logs,
     get_run_llm_calls,
+    get_run_logs,
     get_run_report,
     get_run_timeline,
     init_db,
@@ -67,7 +69,7 @@ def _get_error_hint(error_msg: str) -> str:
     return ""
 
 
-async def _process_events(event_queue: asyncio.Queue, timeout: float = 0.05):
+async def _process_events(event_queue: asyncio.Queue):
     """Drain events from the queue until empty."""
     events = []
     while True:
@@ -93,93 +95,92 @@ async def shutdown():
     close_connections()
 
 
-async def _run_research(state: dict[str, Any], run_id: str) -> None:
-    """Background task wrapper that executes the research graph."""
+def _initial_state(request: ResearchRequest, run_id: str) -> dict[str, Any]:
+    cfg = get_config()
+    return {
+        "user_query": request.query,
+        "run_id": run_id,
+        "depth": request.depth,
+        "events": [],
+        "errors": [],
+        # None means "use the depth profile's value"
+        "max_iterations": request.max_iterations,
+        "quality_threshold": request.quality_threshold,
+        "context_compress_retries": (
+            request.context_compress_retries or cfg.context_compress_retries
+        ),
+        "keep_tool_results": request.keep_tool_results or cfg.keep_tool_results,
+        "document_collections": request.document_collections or [],
+        "output_language": request.output_language or cfg.output_language,
+    }
+
+
+async def _run_research(
+    state: dict[str, Any], run_id: str, on_event: Callable[[dict], Awaitable[None]],
+) -> dict[str, Any]:
+    """Run the research graph and record its outcome.
+
+    Saving happens here rather than in the request handler, so a run that finishes
+    after the browser tab was closed still keeps its report.
+    """
     try:
-        async def _noop_event(evt: dict[str, Any]) -> None:
-            pass
-
         final_state = await build_and_run_graph(
-            state, _noop_event, cancel_event=_cancel_flags.get(run_id),
+            state, on_event, cancel_event=_cancel_flags.get(run_id),
         )
-
-        final_content = final_state.get("cited_report") or final_state.get("report", "")
-        report_path = ""
-        if final_content:
-            report_path = await asyncio.to_thread(export_markdown, final_content)
-
-        source_count = len(final_state.get("sources", []))
-        report_count = len(final_state.get("subagent_reports", []))
-        iterations = final_state.get("iteration_count", 0)
-
+        content = final_state.get("cited_report") or final_state.get("report", "")
+        report_path = await asyncio.to_thread(export_markdown, content, run_id=run_id)
         await update_run_status(
             run_id, "completed",
-            total_sources=source_count,
-            total_reports=report_count,
-            iterations=iterations,
+            total_sources=len(final_state.get("sources", [])),
+            total_reports=len(final_state.get("subagent_reports", [])),
+            iterations=final_state.get("iteration_count", 0),
             report_path=report_path,
+            usage=final_state.get("usage"),
         )
+        return final_state
     except asyncio.CancelledError:
         await update_run_status(run_id, "cancelled")
         raise
     except Exception as e:
         logger.exception("Research task failed: %s", e)
         await update_run_status(run_id, "failed")
+        raise
     finally:
         _cancel_flags.pop(run_id, None)
         active_runs.pop(run_id, None)
 
 
-@app.post("/api/research")
-async def start_research(request: ResearchRequest) -> ResearchResponse:
+async def _launch(
+    request: ResearchRequest, on_event: Callable[[dict], Awaitable[None]],
+) -> tuple[str, asyncio.Task]:
+    """Record the run, then start it in the background."""
+    cfg = get_config()
     run_id = os.urandom(8).hex()
     _cancel_flags[run_id] = asyncio.Event()
-    cfg = get_config()
-
-    state = {
-        "user_query": request.query,
-        "run_id": run_id,
-        "depth": request.depth,
-        "events": [],
-        "errors": [],
-        "max_iterations": request.max_iterations or 2,
-        "quality_threshold": request.quality_threshold or cfg.quality_threshold,
-        "context_compress_retries": request.context_compress_retries or cfg.context_compress_retries,
-        "keep_tool_results": request.keep_tool_results or cfg.keep_tool_results,
-        "document_collections": request.document_collections or [],
-        "output_language": request.output_language or cfg.output_language,
-    }
-
-    task = asyncio.create_task(_run_research(state, run_id))
-    active_runs[run_id] = {
-        "query": request.query,
-        "status": "running",
-        "task": task,
-    }
-
     await persist_run(run_id, request.query, cfg.base_url, cfg.default_model)
+    task = asyncio.create_task(_run_research(_initial_state(request, run_id), run_id, on_event))
+    # The task may outlive its request. Read its error so asyncio does not log it again.
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    active_runs[run_id] = {"query": request.query, "status": "running", "task": task}
+    return run_id, task
+
+
+@app.post("/api/research")
+async def start_research(request: ResearchRequest) -> ResearchResponse:
+    async def _ignore_event(_event: dict) -> None:
+        pass
+
+    run_id, _task = await _launch(request, _ignore_event)
     return ResearchResponse(run_id=run_id, status="started")
 
 
 @app.post("/api/research/stream", include_in_schema=False)
 async def stream_research(request: ResearchRequest):
-    run_id = os.urandom(8).hex()
-    _cancel_flags[run_id] = asyncio.Event()
     cfg = get_config()
-
-    # Register in active_runs so history page can query / cancel it
-    active_runs[run_id] = {
-        "query": request.query,
-        "status": "running",
-        "task": None,
-    }
+    event_queue: asyncio.Queue = asyncio.Queue()
+    run_id, task = await _launch(request, event_queue.put)
 
     async def generator():
-        event_queue: asyncio.Queue = asyncio.Queue()
-
-        async def on_event(event: dict):
-            await event_queue.put(event)
-
         yield serialize_event("phase-update", {
             "phase": "init",
             "message": f"Starting research (model: {cfg.default_model})",
@@ -187,86 +188,39 @@ async def stream_research(request: ResearchRequest):
             "model": cfg.default_model,
         })
 
-        try:
-            state = {
-                "user_query": request.query,
-                "run_id": run_id,
-                "depth": request.depth,
-                "events": [],
-                "errors": [],
-                "max_iterations": request.max_iterations or 2,
-                "quality_threshold": request.quality_threshold or cfg.quality_threshold,
-                "context_compress_retries": request.context_compress_retries or cfg.context_compress_retries,
-                "keep_tool_results": request.keep_tool_results or cfg.keep_tool_results,
-                "document_collections": request.document_collections or [],
-                "output_language": request.output_language or cfg.output_language,
-            }
-
-            graph_task = asyncio.create_task(
-                build_and_run_graph(state, on_event, cancel_event=_cancel_flags.get(run_id))
-            )
-            active_runs[run_id]["task"] = graph_task
-
-            # Clean up resources when the task finishes (regardless of client disconnect)
-            def _cleanup_task(_fut):
-                _cancel_flags.pop(run_id, None)
-                active_runs.pop(run_id, None)
-
-            graph_task.add_done_callback(_cleanup_task)
-
-            while not graph_task.done():
-                done, _ = await asyncio.wait([graph_task], timeout=0.1)
-                events = await _process_events(event_queue)
-                for evt in events:
-                    for sse in _translate_event(evt):
-                        yield sse
-
-            # Drain remaining events
-            events = await _process_events(event_queue)
-            for evt in events:
+        while not task.done():
+            await asyncio.wait([task], timeout=0.1)
+            for evt in await _process_events(event_queue):
                 for sse in _translate_event(evt):
                     yield sse
 
-            final_state = graph_task.result()
-            final_content = final_state.get("cited_report") or final_state.get("report", "")
-            report_path = ""
-            if final_content:
-                yield serialize_event("final-result", {"content": final_content})
-                report_path = export_markdown(final_content)
-
-            source_count = len(final_state.get("sources", []))
-            report_count = len(final_state.get("subagent_reports", []))
-            iterations = final_state.get("iteration_count", 0)
-
-            await update_run_status(
-                run_id, "completed",
-                total_sources=source_count,
-                total_reports=report_count,
-                iterations=iterations,
-                report_path=report_path,
-            )
-
-            yield serialize_event("complete", {
-                "message": "Research complete",
-                "run_id": run_id,
-                "total_sources": source_count,
-                "total_reports": report_count,
-                "iterations": iterations,
-                "model": cfg.default_model,
+        if task.cancelled():
+            yield serialize_event("error", {
+                "error": "Research cancelled", "phase": "pipeline", "hint": "", "run_id": run_id,
             })
-
-        except asyncio.CancelledError:
-            # Client disconnected — stop streaming, but do NOT cancel the research task.
-            # graph_task continues running in background; _cleanup_task handles cleanup.
+            return
+        if (error := task.exception()) is not None:
+            yield serialize_event("error", {
+                "error": str(error),
+                "phase": "pipeline",
+                "hint": _get_error_hint(str(error)),
+                "run_id": run_id,
+            })
             return
 
-        except Exception as e:
-            await update_run_status(run_id, "failed")
-            yield serialize_event("error", {
-                "error": str(e),
-                "phase": "pipeline",
-                "hint": _get_error_hint(str(e)),
-            })
+        final_state = task.result()
+        yield serialize_event("final-result", {
+            "content": final_state.get("cited_report") or final_state.get("report", ""),
+        })
+        yield serialize_event("complete", {
+            "message": "Research complete",
+            "run_id": run_id,
+            "total_sources": len(final_state.get("sources", [])),
+            "total_reports": len(final_state.get("subagent_reports", [])),
+            "iterations": final_state.get("iteration_count", 0),
+            "usage": final_state.get("usage"),
+            "model": cfg.default_model,
+        })
 
     return StreamingResponse(
         generator(),
@@ -377,7 +331,8 @@ async def update_config(request: ConfigUpdateRequest):
     cfg = reload_config()
     if request.base_url is not None:
         cfg.base_url = request.base_url
-    if request.api_key is not None:
+    # The settings page shows a masked key and sends it back unchanged
+    if request.api_key is not None and "****" not in request.api_key:
         cfg.api_key = request.api_key
     if request.default_model is not None:
         cfg.default_model = request.default_model
@@ -394,6 +349,7 @@ async def update_config(request: ConfigUpdateRequest):
         for role_name, role_data in request.roles.items():
             cfg.roles[role_name] = RoleConfig(
                 model=role_data.get("model", cfg.default_model),
+                reasoning_effort=role_data.get("reasoning_effort"),
             )
     save_config(cfg)
     from . import llm
