@@ -89,6 +89,11 @@ async function initSettingsPage() {
     `;
 
     document.getElementById('s-provider').addEventListener('change', showProvider);
+    // A saved key belongs to its address, so a new address needs its own
+    document.getElementById('s-base-url').addEventListener('change', () => {
+      const key = document.getElementById('s-api-key');
+      if (key.value.includes('****')) key.value = '';
+    });
     container.querySelectorAll('.settings-role').forEach(row => {
       const load = () => loadModelOptions(
         row.querySelector('select').value || cfg.provider, `s-models-${row.dataset.role}`,
